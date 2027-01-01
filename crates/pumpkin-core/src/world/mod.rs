@@ -30,7 +30,6 @@ use crossbeam::channel::Receiver;
 use dashmap::DashMap;
 use pumpkin_data::chunk::Biome;
 use pumpkin_data::item::{BedrockItem, BedrockItemVersion};
-use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::poi_type::PoiType;
 use pumpkin_protocol::bedrock::client::item_registry::{CItemRegistry, ItemData};
 use pumpkin_protocol::bedrock::client::level_event::{CLevelEvent, LevelEvent};
@@ -49,12 +48,14 @@ use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
 use std::{collections::HashMap, sync::atomic::Ordering};
-use tracing::{debug, error, info, trace, warn};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, error, info, warn};
 
 pub mod chunks;
 pub use chunks::{chunker, generation_cache};
 pub mod entities;
 pub(crate) use entities::EntityIndex;
+use entities::PlayerRegistry;
 pub use entities::{entity_islands, entity_tracker};
 mod block_update;
 mod broadcast;
@@ -66,6 +67,10 @@ pub mod game_event;
 mod info;
 mod plugin_events;
 mod raycast;
+mod respawn;
+mod save;
+mod shared_gameplay;
+mod shutdown;
 use entity_persistence::GeneratedSpawns;
 mod player_search;
 pub(crate) use game_event::vibration;
@@ -87,6 +92,7 @@ pub use spawner::{
 };
 pub mod stopwatches;
 mod tick;
+mod transfer;
 
 use crate::block::BlockEvent;
 use crate::{
@@ -98,19 +104,18 @@ use crate::{
         r#type::{load_entity_from_nbt, load_static_entity_from_nbt, self_and_passengers},
     },
     error::PumpkinError,
-    net::{ClientPlatform, bedrock::BedrockClient, java::JavaClient},
+    net::{
+        ClientPlatform, bedrock::BedrockClient, chunk_sender::CenterChunkReservation,
+        java::JavaClient,
+    },
     plugin::{
         block::block_break::BlockBreakEvent,
-        player::{
-            player_change_world::PlayerChangeWorldEvent, player_join::PlayerJoinEvent,
-            player_leave::PlayerLeaveEvent, player_respawn::PlayerRespawnEvent,
-        },
+        player::{player_join::PlayerJoinEvent, player_leave::PlayerLeaveEvent},
     },
     server::Server,
 };
 use arc_swap::ArcSwap;
 use border::Worldborder;
-use bytes::BufMut;
 use chunks::active_chunks::{ActiveChunkTracker, ActivePlayerArea, TickingChunks};
 pub use explosion::{
     BlockInteraction, DefaultExplosionDamageCalculator, Explosion, ExplosionDamageCalculator,
@@ -119,7 +124,6 @@ pub use explosion::{
 use pumpkin_config::BasicConfiguration;
 use pumpkin_data::block_properties::is_air;
 use pumpkin_data::block_rotation::{Mirror, Rotation};
-use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::MobCategory;
 use pumpkin_data::fluid::FluidState;
@@ -128,8 +132,6 @@ use pumpkin_data::{
     Block, BlockStateId, entity::EntityType, fluid::Fluid, item_stack::ItemStack, world::WorldEvent,
 };
 use pumpkin_data::{BlockDirection, BlockState, translation};
-use pumpkin_inventory::Clearable;
-use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 use pumpkin_inventory::screen_handler::InventoryPlayer;
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
 use pumpkin_protocol::bedrock::client::set_actor_data::{
@@ -138,13 +140,13 @@ use pumpkin_protocol::bedrock::client::set_actor_data::{
 use pumpkin_protocol::bedrock::client::start_game::{
     BlockProperty, CStartGame, ServerTelemetryData,
 };
+use pumpkin_protocol::java::client::play::CBlockEvent;
 use pumpkin_protocol::java::client::play::{
-    CBlockUpdate, CRespawn, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
+    CBlockUpdate, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
 };
 use pumpkin_protocol::java::client::play::{
-    CPlayerSpawnPosition, CRecipeBookAdd, CRecipeBookSettings, CSystemChatMessage,
+    CPlayerSpawnPosition, CRecipeBookSettings, CSystemChatMessage,
 };
-use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_protocol::{
     bedrock::client::{
         block_event::CBlockEvent as CBedrockBlockEvent,
@@ -161,14 +163,10 @@ use pumpkin_protocol::{
         self,
         client::play::{
             CBlockEntityData, CGameEvent, CLogin, CMultiBlockUpdate, CPlayerInfoUpdate,
-            CRemoveEntities, CRemovePlayerInfo, CSetSelectedSlot, GameEvent, InitChat,
-            PlayerAction, PlayerInfoFlags,
+            CRemovePlayerInfo, CSetSelectedSlot, GameEvent, InitChat, PlayerAction,
+            PlayerInfoFlags,
         },
     },
-};
-use pumpkin_protocol::{
-    codec::item_stack_seralizer::ItemStackSerializer,
-    java::client::play::{CBlockEvent, CSetEquipment},
 };
 use pumpkin_util::resource_location::ResourceLocation;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
@@ -219,6 +217,7 @@ use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
 use crate::world::players::player_touch::{pickup_body, touch_entities};
 use pumpkin_world::chunk::ChunkHeightmapType;
+use transfer::PendingPortalTeleport;
 use uuid::Uuid;
 use weather::Weather;
 
@@ -229,7 +228,7 @@ const BLOCK_EVENT_RANGE: f64 = 64.0;
 const PRECIPITATION_CHANCE: i64 = 48;
 pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 
-const fn bedrock_dimension_id(dimension: &Dimension) -> i32 {
+pub(crate) const fn bedrock_dimension_id(dimension: &Dimension) -> i32 {
     match dimension.minecraft_name.as_bytes() {
         b"minecraft:the_nether" => 1,
         b"minecraft:the_end" => 2,
@@ -258,6 +257,35 @@ enum EntityTurn<'a> {
 }
 
 impl EntityTurn<'_> {
+    // Retry a retired route only if the callback never started. Retrying a callback error
+    // could run the same turn twice.
+    fn start<T>(
+        self,
+        world: &World,
+        member: RegionMember,
+        work: impl FnOnce() -> T,
+    ) -> Result<Option<T>, pumpkin_scheduler::SchedulerError> {
+        use pumpkin_scheduler::SchedulerError;
+        let regions = world.regions();
+        let Some(route) = regions.published_region_for_member(member) else {
+            if regions.is_closed() {
+                return Err(SchedulerError::Stopped);
+            }
+            if regions.needs_maintenance() || regions.published_region_for_member(member).is_some()
+            {
+                return Ok(None);
+            }
+            return Err(SchedulerError::InactiveRegionContext);
+        };
+        match self.run(route, work) {
+            Err(SchedulerError::Stopped) if !regions.is_closed() && !regions.is_current(route) => {
+                Ok(None)
+            }
+            Err(SchedulerError::RegionNotOwned { .. }) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     fn run<T>(
         self,
         route: pumpkin_scheduler::RegionRoute,
@@ -278,6 +306,7 @@ impl EntityTurn<'_> {
 fn tick_passengers(
     vehicle: &dyn EntityBase,
     ticking: &FxHashSet<i32>,
+    chunks: &TickingChunks,
     server: &Server,
     context: Option<EntityTurn<'_>>,
 ) -> Result<(), pumpkin_scheduler::SchedulerError> {
@@ -297,12 +326,17 @@ fn tick_passengers(
             continue;
         }
         let tick = || {
-            if passenger.get_player().is_some() {
-                // Players already ran their gameplay tick in the player phase.
+            if passenger.get_player().is_some() || chunks.has_separate_turn(&passenger) {
+                // Riders with their own tick still need to follow the vehicle.
                 crate::entity::position_rider(vehicle, passenger.as_ref());
             } else {
                 let active = ticking.contains(&rider.entity_id);
                 if active {
+                    if let Some(selection) = &chunks.entities
+                        && !selection.claim(&passenger)
+                    {
+                        return Ok(());
+                    }
                     tick_entity(passenger.as_ref(), server);
                     if rider.is_removed() {
                         return Ok(());
@@ -315,7 +349,7 @@ fn tick_passengers(
                     return Ok(());
                 }
             }
-            tick_passengers(passenger.as_ref(), ticking, server, context)
+            tick_passengers(passenger.as_ref(), ticking, chunks, server, context)
         };
         if let Some(context) = context {
             let world = rider.world.load_full();
@@ -467,18 +501,6 @@ impl PumpkinError for GetBlockError {
     }
 }
 
-/// A portal crossing waiting for access to the source and destination.
-///
-/// The world looks up the entity by ID when it processes the crossing.
-/// If the entity has left the world in the meantime, the request is discarded.
-struct PendingPortalTeleport {
-    revision: u64,
-    destination: Option<Arc<pumpkin_world::level::FetchTicket>>,
-    entity_id: i32,
-    cause: TeleportCause,
-    transition: portal::PortalDestination,
-}
-
 /// Pumpkin's own world data, empty when missing or unreadable.
 fn read_custom_data(level: &Level) -> NbtCompound {
     let path = level
@@ -498,8 +520,10 @@ fn read_custom_data(level: &Level) -> NbtCompound {
 }
 
 type UnloadedEntities = (Vec<(ChunkPos, Arc<dyn EntityBase>)>, Arc<SpawnState>);
+type PendingPairings = Option<Vec<Arc<entity_tracker::TrackedEntity>>>;
 
-type PlayerRegistry = Vec<Arc<Player>>;
+// The permit count must fit the u32 argument to try_acquire_many.
+const TRANSFER_PERMITS: u32 = Semaphore::MAX_PERMITS as u32;
 
 /// Holds the live gameplay state for one dimension.
 ///
@@ -589,7 +613,7 @@ pub struct World {
     pub(crate) raids_tick_lock: std::sync::Mutex<()>,
     /// Serializes `save_dimension_data` snapshot capture and disk replacement so concurrent saves
     /// cannot rename an older snapshot over a newer one.
-    dimension_data_save_lock: tokio::sync::Mutex<()>,
+    dimension_data_save_lock: Arc<tokio::sync::Mutex<()>>,
     /// Chunks whose portal records were rebuilt this session. Locked while an exit portal is
     /// found or created, so entities entering together share a new one.
     portal_checked_chunks: tokio::sync::Mutex<FxHashSet<Vector2<i32>>>,
@@ -620,8 +644,8 @@ pub struct World {
     ticking_block_entities:
         DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>, FxBuildHasher>,
     pending_activation: crossbeam::queue::SegQueue<ChunkPos>,
-    /// Players waiting for terrain under their existing chunk tickets.
-    waiting_for_terrain: DashMap<ChunkPos, FxHashMap<Uuid, Weak<Player>>>,
+    /// Chunks waiting for entity data, terrain or a region tick.
+    watched_entities: DashMap<ChunkPos, chunks::activation::EntityChunkWatch, FxBuildHasher>,
     /// Moving blocks, for their tick order and collisions.
     pub(crate) moving_blocks: redstone::moving_blocks::MovingBlocks,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
@@ -634,8 +658,11 @@ pub struct World {
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
     entity_regions: std::sync::Mutex<Option<Arc<tick::EntityRegions>>>,
+    turn: tokio::sync::Mutex<crate::server::tick_task::TickTask>,
     regional_ticks: tokio::sync::Mutex<tick::RegionalTicks>,
     chunk_tick_batches: DashMap<Option<pumpkin_scheduler::RegionRoute>, tick::ChunkTickBatch>,
+    transfers: Arc<Semaphore>,
+    close_result: std::sync::OnceLock<shutdown::CloseResult>,
 }
 
 #[derive(Clone, Copy)]
@@ -844,7 +871,7 @@ impl World {
             village_siege: village_siege::VillageSiege::default(),
             raids: std::sync::Mutex::new(raids),
             raids_tick_lock: std::sync::Mutex::new(()),
-            dimension_data_save_lock: tokio::sync::Mutex::new(()),
+            dimension_data_save_lock: Arc::default(),
             portal_checked_chunks: tokio::sync::Mutex::default(),
             dragon_fight,
             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
@@ -863,7 +890,7 @@ impl World {
             block_entities: DashMap::default(),
             ticking_block_entities: DashMap::default(),
             pending_activation: crossbeam::queue::SegQueue::new(),
-            waiting_for_terrain: DashMap::new(),
+            watched_entities: DashMap::default(),
             moving_blocks: redstone::moving_blocks::MovingBlocks::default(),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             generation_retries: crossbeam::queue::SegQueue::new(),
@@ -873,6 +900,9 @@ impl World {
             entity_tracker: entity_tracker::EntityTracker::new(),
             entity_regions: std::sync::Mutex::default(),
             chunk_tick_batches: DashMap::new(),
+            transfers: Arc::new(Semaphore::new(TRANSFER_PERMITS as usize)),
+            close_result: std::sync::OnceLock::new(),
+            turn: tokio::sync::Mutex::default(),
             regional_ticks: tokio::sync::Mutex::default(),
         }
     }
@@ -1227,8 +1257,7 @@ impl World {
                 center: player.get_entity().chunk_pos.load(),
                 simulation_distance: sim_dist,
             };
-            // Preserve the published set while its membership is unchanged.
-            // The region tick plan shares it across ticks.
+            // Keep the published chunk set while the player's coverage is unchanged.
             if tracker.players.get(&id) != Some(&area) {
                 tracker.update_player(
                     id,
@@ -1373,50 +1402,45 @@ impl World {
             }
             drop(pending);
             let world = self.clone();
-            if self
-                .level
-                .spawn_task(async move {
-                    // TODO: a refused chunk is read and logged again every tick, see
-                    // `request_entity_chunk`.
-                    let chunk = world.level.get_entity_chunk(pos).await;
-                    let result = world
-                        .run_chunk_job(pos, move |world| {
-                            let still_forced = world
-                                .forced_chunks
+            if !self.level.spawn_detached(async move {
+                // Refused reads can recur on every tick, as in `request_entity_chunk`.
+                let chunk = world.level.get_entity_chunk(pos).await;
+                let result = world
+                    .run_chunk_job(pos, move |world| {
+                        let still_forced = world
+                            .forced_chunks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(&pos)
+                            || world
+                                .game_test_forced_chunks
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .contains(&pos)
-                                || world
-                                    .game_test_forced_chunks
+                                .contains_key(&pos)
+                            || world.has_portal_ticket(pos)
+                            || world.dragon_fight.as_ref().is_some_and(|fight| {
+                                let fight = fight
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .contains_key(&pos)
-                                || world.has_portal_ticket(pos)
-                                || world.dragon_fight.as_ref().is_some_and(|fight| {
-                                    let fight = fight
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    fight.has_players()
-                                        && fight.arena_chunks().any(|chunk| chunk == pos)
-                                });
-                            if still_forced && world.level.is_chunk_loaded(&pos) {
-                                world.activate_entity_chunk(&chunk);
-                            }
-                        })
-                        .await;
-                    if let Err(error) = result
-                        && !error.is_owner_unavailable()
-                    {
-                        warn!("Failed to activate forced entity chunk {pos:?}: {error}");
-                    }
-                    world
-                        .pending_forced_entity_chunks
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&pos);
-                })
-                .is_none()
-            {
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                fight.has_players()
+                                    && fight.arena_chunks().any(|chunk| chunk == pos)
+                            });
+                        if still_forced && world.level.is_chunk_loaded(&pos) {
+                            world.activate_entity_chunk(&chunk);
+                        }
+                    })
+                    .await;
+                if let Err(error) = result
+                    && !error.is_owner_unavailable()
+                {
+                    warn!("Failed to activate forced entity chunk {pos:?}: {error}");
+                }
+                world
+                    .pending_forced_entity_chunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&pos);
+            }) {
                 self.pending_forced_entity_chunks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1425,26 +1449,12 @@ impl World {
         }
 
         if let Some(spawnable_chunks) = spawnable_chunks {
-            self.refresh_spawn_state(|| SpawnState::new(spawnable_chunks, &self.entities, self));
+            self.refresh_spawn_state(|entities| {
+                SpawnState::from_roster(spawnable_chunks, entities, self)
+            });
         } else {
             self.spawn_state.store(Arc::new(SpawnState::empty()));
         }
-    }
-
-    fn refresh_spawn_state(&self, count: impl Fn() -> SpawnState) {
-        // Only repeat the scan under the registration lock if the roster changed.
-        let entities = self.entities.load_full();
-        let mut state = Arc::new(count());
-        let registration = self
-            .entity_registration
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !Arc::ptr_eq(&entities, &self.entities.load()) {
-            state = Arc::new(count());
-        }
-        let previous = self.spawn_state.swap(state);
-        drop(registration);
-        drop(previous);
     }
 
     #[must_use]
@@ -1620,327 +1630,12 @@ impl World {
             .count(player_chunks.collect())
     }
 
-    pub async fn shutdown(&self) -> Result<(), String> {
-        // The tick holding this lock may be waiting for the calling handler.
-        pumpkin_world::region::RegionDirectory::check_can_drain().map_err(|err| err.to_string())?;
-        let drain = self
-            .regional_ticks
-            .lock()
-            .await
-            .close()
-            .await
-            .map_err(|error| format!("Regional tick failed during shutdown: {error}"));
-        let save = self.save_for_shutdown().await;
-        let close = self.close_storage().await;
-        [drain, close, save]
-            .into_iter()
-            .filter_map(Result::err)
-            .reduce(|first, next| format!("{first}. {next}"))
-            .map_or(Ok(()), Err)
-    }
-
-    pub(crate) async fn save_for_unload(&self) -> Result<(), String> {
-        // Hold off the next tick while saving. A failed or cancelled unload
-        // leaves the world on the server, so it must still be able to tick.
-        let mut ticks = self
-            .regional_ticks
-            .try_lock()
-            .map_err(|_| "Cannot unload a world during its tick")?;
-        if ticks.closed {
-            return Err("World is already unloading".to_owned());
-        }
-        ticks.reap(true).await.map_err(|err| err.to_string())?;
-        self.save_for_shutdown().await?;
-        ticks.closed = true;
-        Ok(())
-    }
-
-    async fn save_for_shutdown(&self) -> Result<(), String> {
-        self.save_forced_chunks().await;
-        // A disabled fight has no state to flush. Preserve its unreadable file on unload.
-        self.write_dimension_data(true).await
-    }
-
-    pub(crate) async fn close_storage(&self) -> Result<(), String> {
-        let chunks: Vec<Vector2<i32>> = self
-            .block_entities
-            .iter()
-            .map(|chunk_block_entities| *chunk_block_entities.key())
-            .collect();
-        for chunk_pos in chunks {
-            self.save_block_entities(chunk_pos);
-        }
-
-        // Save block POIs to disk.
-        let save_result = self
-            .portal_poi
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .save_all();
-        if let Err(e) = save_result {
-            error!("Failed to save POI: {e}");
-        }
-
-        self.level.close_storage().await
-    }
-
-    /// Vanilla `ServerLevel.isAllowedToEnterPortal`.
-    pub(crate) fn is_allowed_to_enter_portal(&self, to: &Self) -> bool {
-        to.dimension != Dimension::THE_NETHER
-            || self
-                .level_info
-                .load()
-                .game_rules
-                .allow_entering_nether_using_portals
-    }
-
-    // Java's radius 3 portal ticket keeps the central 3x3 entity-ticking for 300 ticks.
-    const PORTAL_TICKET_TIMEOUT: i64 = 300;
-    const PORTAL_TICKET_LEVEL: i8 =
-        pumpkin_world::chunk_system::ChunkLoading::get_level_from_simulation_distance(1);
-
-    pub(crate) fn place_portal_ticket(&self, pos: BlockPos) {
-        let center = pos.chunk_position();
-        let expires = self
-            .get_world_age()
-            .saturating_add(Self::PORTAL_TICKET_TIMEOUT);
-        let mut tickets = self
-            .portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tickets.insert(center, expires).is_none() {
-            let mut loading = self
-                .level
-                .chunk_loading
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loading.add_ticket(center, Self::PORTAL_TICKET_LEVEL);
-            loading.send_change();
-        }
-    }
-
-    fn portal_chunks(center: Vector2<i32>) -> impl Iterator<Item = Vector2<i32>> {
-        pumpkin_data::chunk_view_lut::get_chebyshev_square(1)
-            .iter()
-            .map(move |&(x, z)| center.add_raw(i32::from(x), i32::from(z)))
-    }
-
-    pub(crate) fn has_portal_ticket(&self, pos: Vector2<i32>) -> bool {
-        let now = self.get_world_age();
-        let tickets = self
-            .portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::portal_chunks(pos)
-            .any(|center| tickets.get(&center).is_some_and(|expires| *expires > now))
-    }
-
-    fn collect_portal_chunks(&self, active: &mut FxHashSet<Vector2<i32>>) {
-        let now = self.get_world_age();
-        self.portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|center, expires| {
-                if now >= *expires {
-                    let mut loading = self
-                        .level
-                        .chunk_loading
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    loading.remove_ticket(*center, Self::PORTAL_TICKET_LEVEL);
-                    loading.send_change();
-                    return false;
-                }
-                active.extend(Self::portal_chunks(*center));
-                true
-            });
-    }
-
-    // ASYNC: Load the exit in the portal lookup task, before the world tick waits on its owners.
-    pub(crate) async fn queue_portal_teleport(
-        &self,
-        entity_id: i32,
-        revision: u64,
-        cause: TeleportCause,
-        transition: portal::PortalDestination,
-    ) {
-        let ticket = match &transition {
-            portal::PortalDestination::Ready(exit) => {
-                let chunk = BlockPos::floored_v(exit.position).chunk_position();
-                let Some(ticket) = exit.new_world.level.retain_chunk(chunk).await else {
-                    return;
-                };
-                if exit.new_world.regions().is_closed() {
-                    return;
-                }
-                Some(ticket)
-            }
-            portal::PortalDestination::Gateway(..) => None,
-        };
-        if self.regions().is_closed() {
-            return;
-        }
-        self.pending_portal_teleports.push(PendingPortalTeleport {
-            revision,
-            destination: ticket.map(Arc::new),
-            entity_id,
-            cause,
-            transition,
-        });
-    }
-
-    pub(crate) fn queue_pending_mount(&self, vehicle_id: i32, player: &Player) {
-        // Reconnecting gives the same account a new entity ID.
-        self.pending_mounts.push((vehicle_id, player.entity_id()));
-    }
-
-    fn complete_gateway(
-        self: &Arc<Self>,
-        target: &Arc<dyn EntityBase>,
-        revision: u64,
-        request: &Arc<()>,
-        exit: Option<crate::block::entities::end_gateway::GatewayExit>,
-    ) {
-        let entity = target.get_entity();
-        if !Arc::ptr_eq(&entity.world.load(), self) {
-            return;
-        }
-        // Release a suspended pearl even when lookup failed or a newer teleport won.
-        let accepted = entity
-            .portal_manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_if(|portal| {
-                portal
-                    .gateway_request
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, request))
-            });
-        if accepted.is_none() || entity.teleport_revision() != revision || !target.can_use_portal()
-        {
-            return;
-        }
-        let Some(position) = exit.and_then(|prepared| prepared.resolve(self)) else {
-            return;
-        };
-        let angle = (entity.entity_type == &EntityType::ENDER_PEARL).then_some(0.0);
-        Entity::complete_portal_teleport(
-            self,
-            target,
-            TeleportCause::EndGateway,
-            portal::TeleportTransition::absolute(self.clone(), position, angle, angle),
-            None,
-        );
-    }
-
-    // ASYNC: A portal crossing may need regions in both worlds before it can move the riders.
-    async fn drain_pending_portal_teleports(
-        self: &Arc<Self>,
-    ) -> Result<(), region::RegionAccessError> {
-        // A region can disappear between planning and dispatch. Leave retries
-        // for the next drain so one missing destination cannot stall the tick.
-        for _ in 0..self.pending_portal_teleports.len() {
-            let Some(pending) = self.pending_portal_teleports.pop() else {
-                break;
-            };
-            let Some(entity) = self.get_entity_by_id(pending.entity_id) else {
-                continue;
-            };
-            let transition = match pending.transition {
-                portal::PortalDestination::Ready(ref transition) => transition,
-                portal::PortalDestination::Gateway(request, exit) => {
-                    // Resolving an exit can build an island before the landing region is known.
-                    self.run_shared_gameplay(move |world| {
-                        world.complete_gateway(&entity, pending.revision, &request, exit);
-                    })
-                    .await?;
-                    continue;
-                }
-            };
-            if entity.get_entity().teleport_revision() != pending.revision {
-                continue;
-            }
-            let position = BlockPos::floored_v(transition.position);
-            let crossing = transition.clone();
-            let destination = pending.destination.clone();
-            let result = self
-                .run_entity_transition(
-                    entity,
-                    transition.new_world.clone(),
-                    position,
-                    Vec::new(),
-                    move |world, entity| {
-                        if entity.get_entity().teleport_revision() == pending.revision {
-                            Entity::complete_portal_teleport(
-                                world,
-                                entity,
-                                pending.cause,
-                                crossing,
-                                destination,
-                            );
-                        }
-                    },
-                )
-                .await;
-            if let Err(error) = result {
-                if !error.is_owner_unavailable() {
-                    return Err(error);
-                }
-                if !self.regions().is_closed() && !transition.new_world.regions().is_closed() {
-                    self.pending_portal_teleports.push(pending);
-                }
-            }
-        }
-        for _ in 0..self.pending_mounts.len() {
-            let Some((vehicle_id, player_id)) = self.pending_mounts.pop() else {
-                break;
-            };
-            let Some(vehicle) = self.get_entity_by_id(vehicle_id) else {
-                continue;
-            };
-            let Some(player) = self.get_player_by_id(player_id) else {
-                continue;
-            };
-            let position = vehicle.get_entity().block_pos.load();
-            let result = self
-                .run_entity_transition(
-                    vehicle,
-                    self.clone(),
-                    position,
-                    vec![player.clone()],
-                    move |world, vehicle| {
-                        if player.get_entity().is_removed()
-                            || player.get_entity().has_vehicle()
-                            || !Arc::ptr_eq(&player.get_entity().world.load(), world)
-                        {
-                            return;
-                        }
-                        vehicle
-                            .get_entity()
-                            .add_passenger_forced(vehicle.clone(), player);
-                    },
-                )
-                .await;
-            if let Err(error) = result {
-                if !error.is_owner_unavailable() {
-                    return Err(error);
-                }
-                if !self.regions().is_closed() {
-                    self.pending_mounts.push((vehicle_id, player_id));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn attach_level_hooks(self: &Arc<Self>) {
         let hook = Arc::downgrade(self) as Weak<dyn ChunkSaveHook>;
         self.level.chunk_save_hook.store(Arc::new(Some(hook)));
     }
 
     fn serialize_block_entity_nbt(&self, block_entity: &dyn BlockEntity) -> NbtCompound {
-        // Clear dirty before reading live state so a concurrent mutation isn't lost.
-        block_entity.clear_dirty();
         let mut nbt = NbtCompound::new();
         block_entity.write_internal(&mut nbt);
         if let Some(custom_data) = self
@@ -1965,6 +1660,8 @@ impl World {
                 .iter()
                 .map(|entity| {
                     let entity = entity.as_ref();
+                    // Clear first so changes made during serialization stay dirty.
+                    entity.clear_dirty();
                     (
                         entity.get_position(),
                         entity,
@@ -2221,7 +1918,8 @@ impl World {
             .filter_map(|(index, entity)| {
                 let base = entity.get_entity();
                 let chunk = base.chunk_pos.load();
-                if active_chunks.contains(chunk) && self.level.is_chunk_loaded(&chunk) {
+                let origin = active_chunks.selected_chunk(entity, chunk)?;
+                if active_chunks.area.contains(&origin) && self.level.is_chunk_loaded(&chunk) {
                     return Some((index, chunk));
                 }
 
@@ -2438,6 +2136,9 @@ impl World {
                 let Some(block_entity) = self.get_block_entity(block_pos) else {
                     continue;
                 };
+                if !self.publish_dirty_block_entity(&block_entity) {
+                    continue;
+                }
                 self.broadcast_block_entity_update(chunk_pos, *block_pos, block_entity.as_ref());
                 if has_bedrock
                     && let Some(data) = block_entity.bedrock_block_actor_data(*block_state_id)
@@ -2506,19 +2207,7 @@ impl World {
                 });
             }
             self.level.should_unload.store(true, Relaxed);
-            let mut cleaned_chunks = self.entity_chunks_to_clean();
-            if !cleaned_chunks.is_empty() {
-                let world_clone = self.clone();
-                if let Some(server) = self.server.upgrade() {
-                    server.spawn_task(async move {
-                        world_clone.retain_active_raid_entity_chunks(&mut cleaned_chunks);
-                        if !cleaned_chunks.is_empty() {
-                            world_clone.remove_entities_in_chunks(&cleaned_chunks).await;
-                            world_clone.level.clean_entity_chunks(&cleaned_chunks);
-                        }
-                    });
-                }
-            }
+            chunker::schedule_chunk_cleanup(self, self.entity_chunks_to_clean());
             // If autosave is configured and this tick will trigger an autosave, don't double notify
             if self.level.autosave_ticks == 0 {
                 self.level.level_channel.notify();
@@ -2536,7 +2225,10 @@ impl World {
                 self.level.level_channel.notify();
                 if self.dragon_fight.is_some() {
                     let world = self.clone();
-                    self.level.spawn_task(async move {
+                    self.level.spawn_detached(async move {
+                        let Ok(_permit) = world.transfers.try_acquire() else {
+                            return;
+                        };
                         if let Err(error) = world.save_dimension_data(false).await {
                             error!("Failed to autosave dimension: {error}");
                         }
@@ -2711,7 +2403,6 @@ impl World {
         routes: &[pumpkin_scheduler::RegionRoute],
         pending: &mut Option<WeatherAndSpawning>,
     ) -> Result<(), pumpkin_scheduler::SchedulerError> {
-        use futures::FutureExt;
         use pumpkin_scheduler::{RegionOwner, SchedulerError};
 
         let mut apply = || {
@@ -2735,11 +2426,7 @@ impl World {
                 .iter()
                 .map(|&route| self.regions().owner(route))
                 .collect::<Result<Vec<_>, _>>()?;
-            RegionOwner::run_group(owners, |context| async move {
-                let _retained = context.retain()?;
-                context.execute(apply)
-            })
-            .now_or_never()
+            RegionOwner::try_run_group(owners, |_| apply())?
         };
         attempt.unwrap_or(Ok(()))
     }
@@ -3636,20 +3323,12 @@ impl World {
         self.entity_tracker
             .add_entity(&(player.clone() as Arc<dyn EntityBase>), self);
 
-        self.send_player_equipment(&player);
+        self.send_bedrock_player_equipment(&player);
         player
             .living_entity
             .send_current_equipment_attribute_modifiers();
 
-        // Broadcast metadata to Java players so they can correctly interact with the new player
-        let skin_parts = player.config.load().skin_parts;
-
-        self.broadcast_skin_parts(
-            &[gameprofile.id],
-            runtime_id as i32,
-            skin_parts,
-            &actor_data,
-        );
+        self.broadcast_bedrock_actor_data(gameprofile.id, || actor_data);
 
         let players = server.player_list();
         for existing in players.iter().filter(|p| {
@@ -3854,114 +3533,28 @@ impl World {
         if client.is_closed() || server.stop_token.is_cancelled() {
             return false;
         }
-        chunker::update_position(player);
-        if !self.send_center_chunk(player).await
-            || client.is_closed()
+        if !self
+            .send_login_position(player, server, position, yaw, pitch)
+            .await
             || server.stop_token.is_cancelled()
         {
             return false;
         }
 
-        debug!("Sending player teleport to {}", player.gameprofile.name);
-        player.request_teleport(position, yaw, pitch);
-
-        // Vanilla pairs after the teleport; range, watched section and chunk readiness need the spawn position.
-        self.pair_new_player_with_tracked_entities(player);
-
         // Vanilla `level.addNewPlayer`: in-range viewers get the spawn from the tracker.
         self.entity_tracker
             .add_entity(&(player.clone() as Arc<dyn EntityBase>), self);
 
-        // Broadcast metadata to Java players so they can correctly interact with the new player
-        let skin_parts = player.config.load().skin_parts;
-
-        self.broadcast_skin_parts(
-            &[player.gameprofile.id],
-            entity_id,
-            skin_parts,
-            &CSetActorData {
-                target_runtime_id: VarULong(entity_id as u64),
-                actor_data: player.get_entity().bedrock_metadata(),
-                synced_properties: PropertySyncData {
-                    int_entries_list: HashMap::new(),
-                    float_entries_list: HashMap::new(),
-                },
-                tick: VarULong(0),
+        self.broadcast_bedrock_actor_data(player.gameprofile.id, || CSetActorData {
+            target_runtime_id: VarULong(entity_id as u64),
+            actor_data: player.get_entity().bedrock_metadata(),
+            synced_properties: PropertySyncData {
+                int_entries_list: HashMap::new(),
+                float_entries_list: HashMap::new(),
             },
-        );
+            tick: VarULong(0),
+        });
 
-        // Sync existing players' world-local entity data.
-        let id = player.gameprofile.id;
-        for existing_player in self
-            .players
-            .load()
-            .iter()
-            .filter(|c| c.gameprofile.id != id)
-        {
-            let config = existing_player.config.load();
-            let mut buf = Vec::new();
-            {
-                let meta = Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION,
-                    config.skin_parts,
-                );
-                let _ = meta.write(&mut buf, &CURRENT_MC_VERSION);
-            };
-            {
-                let meta = Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
-                    config.skin_parts,
-                );
-                let _ = meta.write(&mut buf, &CURRENT_MC_VERSION);
-            };
-            drop(config);
-            // END
-            buf.put_u8(255);
-            client
-                .enqueue_client_packet(&CSetEntityMetadata::new(
-                    existing_player.get_entity().entity_id.into(),
-                    buf.into(),
-                ))
-                .await;
-
-            {
-                let held_item = existing_player.inventory.held_item();
-                let equipment_list = {
-                    let mut equipment_list =
-                        vec![(EquipmentSlot::MAIN_HAND.discriminant(), held_item.clone())];
-
-                    let equipment_guard = existing_player
-                        .inventory
-                        .entity_equipment
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for (slot, item_stack) in &equipment_guard.equipment {
-                        equipment_list.push((slot.discriminant(), item_stack.clone()));
-                    }
-                    equipment_list
-                };
-
-                let equipment: Vec<(i8, ItemStackSerializer)> = equipment_list
-                    .iter()
-                    .map(|(slot, stack)| (*slot, ItemStackSerializer::from(stack.clone())))
-                    .collect();
-
-                let je_packet = CSetEquipment::new(existing_player.entity_id().into(), equipment);
-
-                let be_mob_equipment = pumpkin_protocol::bedrock::client::CMobEquipment {
-                    target_runtime_id: (existing_player.entity_id() as u64).into(),
-                    item: (&held_item).into(),
-                    slot: 0,
-                    selected_slot: 0,
-                    container_id: 0,
-                };
-
-                player
-                    .client
-                    .enqueue_packet_editioned(&je_packet, &be_mob_equipment)
-                    .await;
-            }
-        }
         player.send_client_information();
 
         player.send_abilities_update();
@@ -4058,7 +3651,7 @@ impl World {
 
         player.send_active_effects();
         player.breath_manager.send_air_supply(player);
-        self.send_player_equipment(player);
+        self.send_bedrock_player_equipment(player);
         player
             .living_entity
             .send_current_equipment_attribute_modifiers();
@@ -4073,9 +3666,7 @@ impl World {
             if let Ok(data) = java_client.serialize_packet(&settings_packet) {
                 java_client.send_packet_now(data).await;
             }
-            let dynamic_recipes = server.recipe_manager.get_dynamic_recipes();
-            let add_packet = CRecipeBookAdd::new(true, &dynamic_recipes);
-            if let Ok(data) = java_client.serialize_packet(&add_packet) {
+            if let Ok(data) = server.recipe_manager.replacement_book() {
                 java_client.send_packet_now(data).await;
             }
         }
@@ -4086,26 +3677,15 @@ impl World {
         !client.is_closed() && !server.stop_token.is_cancelled()
     }
 
-    fn send_player_equipment(&self, from: &Player) {
-        let held_item = from.inventory.held_item();
-        let mut equipment_list = vec![(EquipmentSlot::MAIN_HAND.discriminant(), held_item.clone())];
-
-        let equipment_guard = from
-            .inventory
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (slot, item_stack) in &equipment_guard.equipment {
-            equipment_list.push((slot.discriminant(), item_stack.clone()));
+    fn send_bedrock_player_equipment(&self, from: &Player) {
+        if !self
+            .entity_tracker
+            .get_tracked_entity(from.entity_id())
+            .is_some_and(|tracked| tracked.has_bedrock_watchers())
+        {
+            return;
         }
-        drop(equipment_guard);
-
-        let equipment: Vec<(i8, ItemStackSerializer)> = equipment_list
-            .iter()
-            .map(|(slot, stack)| (*slot, ItemStackSerializer::from(stack.clone())))
-            .collect();
-        let je_packet = CSetEquipment::new(from.entity_id().into(), equipment);
-
+        let held_item = from.inventory.held_item();
         let be_mob_equipment = pumpkin_protocol::bedrock::client::CMobEquipment {
             target_runtime_id: (from.entity_id() as u64).into(),
             item: (&held_item).into(),
@@ -4125,7 +3705,7 @@ impl World {
         };
         let be_armor_equipment = from.living_entity.bedrock_armor_packet(&[]);
 
-        self.send_to_tracking_players_editioned(from.get_entity(), &je_packet, &be_mob_equipment);
+        self.send_to_tracking_players_bedrock(from.get_entity(), &be_mob_equipment);
         self.send_to_tracking_players_bedrock(from.get_entity(), &be_offhand_equipment);
         self.send_to_tracking_players_bedrock(from.get_entity(), &be_armor_equipment);
     }
@@ -4217,424 +3797,6 @@ impl World {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub async fn respawn_player(self: &Arc<Self>, player: &Arc<Player>, alive: bool) {
-        let last_death_location = player
-            .last_death_location
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
-        let data_kept = u8::from(alive);
-
-        let server = self.server.upgrade();
-        let default_world = server
-            .as_ref()
-            .map_or_else(|| self.clone(), |s| s.find_respawn_dimension());
-
-        // Copy spawn info from default world level_info to avoid holding lock across await
-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
-            let info = default_world.level_info.load();
-            (
-                info.spawn_x,
-                info.spawn_y,
-                info.spawn_z,
-                info.spawn_yaw,
-                info.spawn_pitch,
-                info.game_rules.keep_inventory,
-            )
-        };
-
-        // Get respawn position and dimension
-        let (position, yaw, pitch, respawn_dimension) = if let Some(respawn) =
-            player.calculate_respawn_point(true).await
-        {
-            (
-                respawn.position,
-                respawn.yaw,
-                respawn.pitch,
-                respawn.dimension,
-            )
-        } else {
-            // No valid respawn point - send notification if player had one set
-            if player
-                .respawn_point
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
-            {
-                player
-                    .send_client_packet(&CGameEvent::new(GameEvent::NoRespawnBlockAvailable, 0.0))
-                    .await;
-                let mut guard = player
-                    .respawn_point
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(point) = guard.as_ref()
-                    && !point.force
-                {
-                    *guard = None;
-                }
-            }
-
-            // FIXME: This spawn position calculation is incorrect. Should use vanilla's
-            // proper spawn position calculation (see #1381). The y-level calculation
-            // needs to account for spawn radius and find a safe spawn position.
-            let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
-            default_world
-                .level
-                .get_or_fetch_chunk(chunk_pos, |_| ())
-                .await;
-            let pos_y = default_world.spawn_y_at(Vector2::new(spawn_x, spawn_z), spawn_y);
-
-            (
-                Vector3::new(
-                    f64::from(spawn_x) + 0.5,
-                    f64::from(pos_y),
-                    f64::from(spawn_z) + 0.5,
-                ),
-                spawn_yaw,
-                spawn_pitch,
-                default_world.dimension.clone(),
-            )
-        };
-
-        let mut spawn_loc_event = crate::plugin::api::events::player::player_spawn_location::PlayerSpawnLocationEvent::new(
-            player.clone(),
-            position,
-        );
-        if let Some(ref s) = server {
-            spawn_loc_event = s.plugin_manager.fire(s, spawn_loc_event).await;
-        }
-        let position = spawn_loc_event.spawn_pos;
-
-        // Candidate destination world for a cross-dimension respawn.
-        let candidate_world = if respawn_dimension == self.dimension {
-            None
-        } else {
-            server.as_ref().map_or_else(
-                || {
-                    warn!("Could not get server for cross-dimension respawn");
-                    None
-                },
-                |s| {
-                    let worlds = s.worlds.load();
-                    worlds
-                        .iter()
-                        .find(|w| w.dimension == respawn_dimension)
-                        .cloned()
-                },
-            )
-        };
-
-        // Fire PlayerChangeWorldEvent (cancellable) before the transfer; it runs before
-        // the non-cancellable PlayerRespawnEvent, which observes the resolved world.
-        let (resolved_world, position, yaw, pitch) = if let Some(new_world) = candidate_world {
-            if let Some(ref s) = server {
-                let mut event = PlayerChangeWorldEvent {
-                    player: player.clone(),
-                    previous_world: self.clone(),
-                    new_world: new_world.clone(),
-                    position,
-                    yaw,
-                    pitch,
-                    cancelled: false,
-                };
-                event = s.plugin_manager.fire(s, event).await;
-
-                if event.cancelled {
-                    (None, position, yaw, pitch)
-                } else {
-                    let destination = event.new_world;
-                    let position = event.position;
-                    let yaw = event.yaw;
-                    let pitch = event.pitch;
-
-                    // Skip the transfer if redirected back to the current world.
-                    if destination.uuid != self.uuid {
-                        if !destination.can_enter_chunk(player, position).await {
-                            return;
-                        }
-                        debug!(
-                            "Cross-dimension respawn: {} -> {}",
-                            self.dimension.minecraft_name, destination.dimension.minecraft_name
-                        );
-
-                        // Detach from the old world before publishing into the new one, so no
-                        // observer sees the player in a world whose chunk manager doesn't match.
-                        if self.remove_player(player, false).await.is_none() {
-                            return;
-                        }
-                        player.unload_watched_chunks(self).await;
-                        player.change_world_chunks(&self.level, &destination);
-                        destination.insert_transferred_player(player, position, yaw, pitch);
-                    }
-
-                    (Some(destination), position, yaw, pitch)
-                }
-            } else {
-                warn!("Server dropped during cross-dimension respawn");
-                (None, position, yaw, pitch)
-            }
-        } else {
-            if respawn_dimension != self.dimension {
-                warn!(
-                    "Target world {:?} not found, using world spawn in {:?}",
-                    respawn_dimension, self.dimension
-                );
-            }
-            (None, position, yaw, pitch)
-        };
-
-        // Cancelled or unresolved cross-dimension respawns fall back to the current
-        // world's spawn below; otherwise the resolved values from the event apply.
-        let (target_world, position, yaw, pitch) = resolved_world.as_ref().map_or_else(
-            || (self.clone(), position, yaw, pitch),
-            |new_world| (new_world.clone(), position, yaw, pitch),
-        );
-
-        if target_world.uuid == self.uuid && !target_world.can_enter_chunk(player, position).await {
-            return;
-        }
-
-        // Notify plugins that the player has respawned (non-cancellable).
-        if let Some(server) = self.server.upgrade() {
-            server
-                .plugin_manager
-                .fire(
-                    &server,
-                    PlayerRespawnEvent::new(
-                        player.clone(),
-                        self.clone(),
-                        target_world.clone(),
-                        position,
-                        yaw,
-                        pitch,
-                        alive,
-                    ),
-                )
-                .await;
-        }
-
-        // Send respawn packet with target dimension (using send_packet_now to ensure proper order)
-        player
-            .send_client_packet(&CRespawn::new(
-                PlayerSpawnData::new(
-                    target_world.dimension.clone(),
-                    biome::hash_seed(target_world.level.seed.0),
-                    player.gamemode.load() as u8,
-                    player.gamemode.load() as i8,
-                    false,
-                    target_world.is_flat(),
-                    last_death_location,
-                    VarInt(player.get_entity().portal_cooldown.load(Ordering::Relaxed) as i32),
-                    target_world.sea_level.into(),
-                ),
-                data_kept,
-            ))
-            .await;
-
-        // Inform the client of the default spawn position so the client doesn't
-        // fall back to (0, 2, 0) while the world reloads (fixes rubberbanding).
-        // This must be sent after the CRespawn packet for proper client positioning.
-        let spawn_block_pos = BlockPos(Vector3::new(
-            position.x.round() as i32,
-            position.y.round() as i32,
-            position.z.round() as i32,
-        ));
-        let bedrock_dimension = bedrock_dimension_id(&target_world.dimension);
-        player
-            .send_packet_now_editioned(
-                &CPlayerSpawnPosition::new(
-                    spawn_block_pos,
-                    yaw,
-                    pitch,
-                    target_world.dimension.minecraft_name.to_string(),
-                ),
-                &pumpkin_protocol::bedrock::client::CSetSpawnPosition {
-                    spawn_position_type:
-                        pumpkin_protocol::bedrock::client::SpawnPositionType::WorldRespawn,
-                    block_position: spawn_block_pos,
-                    dimension_type: bedrock_dimension.into(),
-                    spawn_block_pos,
-                },
-            )
-            .await;
-
-        // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
-        player.set_client_loaded(false);
-        player.reset_scoreboard_values_on_respawn(keep_inventory);
-        if !keep_inventory {
-            player.set_experience(0, 0.0, 0);
-            player.inventory.clear();
-        }
-
-        player.get_entity().set_pos(position);
-        player.get_entity().set_rotation(yaw, pitch);
-        player.get_entity().last_pos.store(position);
-        // Restore health last so pickups only resume at the respawn position.
-        player.living_entity.reset_state();
-
-        player.send_permission_lvl_update();
-
-        player.hunger_manager.restart();
-
-        // TODO: difficulty, exp bar, status effect
-
-        // Registered after positioning; a same-dimension respawn keeps its client entities.
-        if target_world.uuid == self.uuid {
-            // Clients never remove a dead entity themselves, so viewers would keep the corpse.
-            target_world
-                .entity_tracker
-                .respawn_entity(&(player.clone() as Arc<dyn EntityBase>), &target_world);
-        } else {
-            target_world.add_arriving_player(player);
-            target_world
-                .entity_tracker
-                .repair_respawned_player(player, &target_world);
-        }
-
-        player
-            .living_entity
-            .send_current_equipment_attribute_modifiers();
-        player
-            .living_entity
-            .apply_and_send_equipment_attribute_modifiers(&[(
-                pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND,
-                player.inventory.held_item(),
-            )]);
-
-        // Load chunks and send world info FIRST (before teleport packet)
-        target_world.send_world_info(player);
-        if !target_world.send_center_chunk(player).await {
-            return;
-        }
-
-        // Send teleport packet after at least the center chunk was delivered
-        player.request_teleport(position, yaw, pitch);
-
-        target_world.refresh_java_player_for_bedrock(player).await;
-    }
-
-    // NOTE: This function doesn't actually await on anything, it just spawns two tokio tasks
-    /// IMPORTANT: Chunks have to be non-empty
-    fn spawn_world_entity_chunks(self: &Arc<Self>, player: Arc<Player>, chunks: Vec<Vector2<i32>>) {
-        #[cfg(debug_assertions)]
-        let inst = std::time::Instant::now();
-
-        // Note: `chunks` originates from `Cylindrical::changed_chunks`, which is
-        // already ordered from closest to farthest from center by the precompiled
-        // cylindrical chunk view LUT. No re-sorting needed.
-
-        let mut entity_receiver = self.level.receive_entity_chunks(chunks);
-        let level = self.level.clone();
-        let world = self.clone();
-
-        player.clone().spawn_task(async move {
-            'main: loop {
-                let recv_result = tokio::select! {
-                    () = player.client.await_close_interrupt() => {
-                        debug!("Canceling player packet processing");
-                        None
-                    },
-                    recv_result = entity_receiver.recv() => {
-                        recv_result
-                    }
-                };
-
-                let Some((chunk_weak, _first_load)) = recv_result else {
-                    break;
-                };
-
-                let Some(chunk) = chunk_weak.upgrade() else {
-                    continue;
-                };
-
-                let position = Vector2::new(chunk.x, chunk.z);
-
-                if !level.is_chunk_watched(&position) {
-                    // No longer watched: don't make its entities live. Leave the
-                    // serialized data untouched so the normal unload path persists
-                    // it as-is (nothing went live, so there is nothing to save).
-                    trace!(
-                        "Received entity chunk {:?}, but it is no longer watched; leaving it for the unload path",
-                        &position
-                    );
-                    continue 'main;
-                }
-
-                // Hold the entry while checking publication so a load between
-                // this check and registration cannot miss the waiting player.
-                if !level.is_chunk_loaded(&position) {
-                    let mut waiting = world.waiting_for_terrain.entry(position).or_default();
-                    if !level.is_chunk_loaded(&position) && level.is_chunk_watched(&position) {
-                        waiting.insert(player.gameprofile.id, Arc::downgrade(&player));
-                        continue;
-                    }
-                }
-                world.activate_watched_chunk(&player, &chunk, position).await;
-            }
-
-            #[cfg(debug_assertions)]
-            debug!("Chunks queued after {}ms", inst.elapsed().as_millis());
-        });
-    }
-
-    // ASYNC: A save can hold the activation lock across disk writes. Wait for
-    // it outside the player's region, then recheck the watch and chunk identity.
-    async fn activate_watched_chunk(
-        self: &Arc<Self>,
-        player: &Arc<Player>,
-        chunk: &SyncEntityChunk,
-        position: ChunkPos,
-    ) {
-        loop {
-            let candidate = chunk.clone();
-            let result = self
-                .run_player_chunk_job(
-                    player.clone(),
-                    region::PlayerChunks::Watched(position),
-                    move |world, player| {
-                        if !world.level.is_chunk_watched(&position)
-                            || !player
-                                .watched_section
-                                .load()
-                                .is_within_distance(position.x, position.y)
-                        {
-                            return false;
-                        }
-                        if let Some(entities) = world.activate_entity_chunk(&candidate) {
-                            for entity in entities {
-                                player.try_restore_vehicle(&entity);
-                            }
-                        } else if candidate.live.load(Ordering::Acquire) {
-                            world
-                                .entity_tracker
-                                .update_player_chunks(&player, &world, &[position]);
-                        } else {
-                            return world.level.read_entity_chunk_sync(&position, |current| {
-                                Arc::ptr_eq(current, &candidate)
-                            }) == Some(true);
-                        }
-                        false
-                    },
-                )
-                .await;
-            match result {
-                Ok(Some(true)) => tokio::select! {
-                    () = player.client.await_close_interrupt() => return,
-                    () = self.level.cancel_token.cancelled() => return,
-                    _guard = chunk.activation_lock.lock() => {}
-                },
-                Err(error) if !error.is_owner_unavailable() => {
-                    warn!("Failed to activate watched entity chunk {position:?}: {error}");
-                    return;
-                }
-                _ => return,
-            }
-        }
-    }
-
     /// Keeps loaded entity chunks in range of non-stopped raids from being evicted while
     /// simulation distance holds their block chunks open outside player view distance.
     pub(crate) fn retain_active_raid_entity_chunks(&self, chunks_to_clean: &mut Vec<Vector2<i32>>) {
@@ -4694,34 +3856,30 @@ impl World {
             }
         }
         let world = self.clone();
-        if self
-            .level
-            .spawn_task(async move {
-                match world.level.load_entity_chunk(pos).await {
-                    Ok(chunk) => {
-                        let result = world
-                            .run_chunk_job(pos, move |world| {
-                                if world.level.is_chunk_loaded(&pos) {
-                                    world.activate_entity_chunk(&chunk);
-                                }
-                            })
-                            .await;
-                        if let Err(error) = result
-                            && !error.is_owner_unavailable()
-                        {
-                            warn!("Failed to activate raid entity chunk {pos:?}: {error}");
-                        }
+        if !self.level.spawn_detached(async move {
+            match world.level.load_entity_chunk(pos).await {
+                Ok(chunk) => {
+                    let result = world
+                        .run_chunk_job(pos, move |world| {
+                            if world.level.is_chunk_loaded(&pos) {
+                                world.activate_entity_chunk(&chunk);
+                            }
+                        })
+                        .await;
+                    if let Err(error) = result
+                        && !error.is_owner_unavailable()
+                    {
+                        warn!("Failed to activate raid entity chunk {pos:?}: {error}");
                     }
-                    Err(err) => error!("Failed to load entity chunk {pos:?}: {err}"),
                 }
-                world
-                    .pending_entity_chunks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&pos);
-            })
-            .is_none()
-        {
+                Err(err) => error!("Failed to load entity chunk {pos:?}: {err}"),
+            }
+            world
+                .pending_entity_chunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pos);
+        }) {
             self.pending_entity_chunks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4746,7 +3904,7 @@ impl World {
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _activation = chunk.activation_lock.try_lock().ok()?;
+        let activation = chunk.activation_lock.try_lock().ok()?;
         if chunk.live.load(Ordering::Acquire)
             || !self
                 .level
@@ -4759,6 +3917,7 @@ impl World {
         self.generated_spawns
             .exclude_arrivals(position, &mut entity_nbts);
         let mut entities = Vec::new();
+        let mut pairings = Some(Vec::new());
         for entity_nbt in &entity_nbts {
             let Some(root) = load_entity_from_nbt(entity_nbt, Vector3::default(), self) else {
                 continue;
@@ -4777,31 +3936,37 @@ impl World {
                 }
 
                 entity.clear_motion_on_chunk_load();
-                let is_restored_raider = entity
+                let restored = entity
                     .get_mob()
                     .and_then(|mob| mob.as_raider())
-                    .is_some_and(|raider| raider.get_raider_data().raid_id.load().is_some());
-                if is_restored_raider {
-                    let _raids_tick = self
-                        .raids_tick_lock
+                    .filter(|raider| raider.get_raider_data().raid_id.load().is_some());
+                let raid_guard = restored.map(|_| {
+                    self.raids_tick_lock
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if self.add_entity_silent(entity.clone()) {
-                        if let Some(raider) = entity.get_mob().and_then(|mob| mob.as_raider()) {
-                            raider.register_restored_raid_membership();
-                        }
-                        entities.push(entity);
-                    }
-                } else if self.add_entity_silent(entity.clone()) {
-                    entities.push(entity);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                if !self.register_claimed_entity(&entity, || true, &mut pairings) {
+                    continue;
                 }
+                if let Some(raider) = restored {
+                    raider.register_restored_raid_membership();
+                }
+                drop(raid_guard);
+                self.add_pending_riders(&entity, &mut pairings);
+                entities.push(entity);
             }
         }
-        entities.extend(self.register_generated_entities(chunk).unwrap_or_default());
+        entities.extend(
+            self.register_generated_entities(chunk, &mut pairings)
+                .unwrap_or_default(),
+        );
         chunk.activation_revision.fetch_add(1, Ordering::Release);
         chunk.live.store(true, Ordering::Release);
         self.level
             .queue_entity_tick_update(Vector2::new(chunk.x, chunk.z));
+        // Spawn callbacks can save this chunk and take the activation lock again.
+        drop(activation);
+        self.finish_pairings(pairings);
         Some(entities)
     }
 
@@ -4812,32 +3977,14 @@ impl World {
         let Some(chunk) = self.level.get_entity_chunk_sync(&position) else {
             return Vec::new();
         };
-        if self.level.is_chunk_loaded(&position)
-            && let Some((_, waiting)) = self.waiting_for_terrain.remove(&position)
-            && !waiting.is_empty()
-        {
-            let world = self.clone();
-            let candidate = chunk.clone();
-            self.level.spawn_task(async move {
-                for player in waiting.into_values().filter_map(|weak| weak.upgrade()) {
-                    if world.level.is_chunk_watched(&position)
-                        && player
-                            .watched_section
-                            .load()
-                            .is_within_distance(position.x, position.y)
-                    {
-                        world
-                            .activate_watched_chunk(&player, &candidate, position)
-                            .await;
-                    }
-                }
-            });
+        if self.watched_entities.contains_key(&position) {
+            self.start_activation(position);
         }
         let data = chunk
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(_activation) = chunk.activation_lock.try_lock() else {
+        let Ok(activation) = chunk.activation_lock.try_lock() else {
             self.pending_activation.push(position);
             return Vec::new();
         };
@@ -4845,16 +3992,20 @@ impl World {
         if !chunk.live.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let Some(entities) = self.register_generated_entities(&chunk) else {
+        let mut pairings = Some(Vec::new());
+        let Some(entities) = self.register_generated_entities(&chunk, &mut pairings) else {
             return Vec::new();
         };
         chunk.activation_revision.fetch_add(1, Ordering::Release);
+        drop(activation);
+        self.finish_pairings(pairings);
         entities
     }
 
     fn register_generated_entities(
         self: &Arc<Self>,
         chunk: &pumpkin_world::level::SyncEntityChunk,
+        pairings: &mut PendingPairings,
     ) -> Option<Vec<Arc<dyn EntityBase>>> {
         let position = Vector2::new(chunk.x, chunk.z);
         let (batch, generated) = self
@@ -4869,15 +4020,15 @@ impl World {
             match kind {
                 GenerationSpawn::Mob { .. } => {
                     entity.init_data_tracker();
-                    self.spawn_generated_entity(&entity, &mut finalized, || {
-                        self.spawn_entity_non_save(entity.clone());
-                        true
-                    });
-                    entities.push(entity);
+                    if self.spawn_generated_entity(&entity, &mut finalized, || {
+                        self.track_spawned_entity_with(&entity, None, pairings)
+                    }) {
+                        entities.push(entity);
+                    }
                 }
                 GenerationSpawn::Structure { .. } => {
                     self.spawn_generated_entity(&entity, &mut finalized, || {
-                        self.spawn_entity(entity.clone())
+                        self.spawn_entity_with_pairings(entity.clone(), || true, pairings)
                     });
                 }
             }
@@ -4941,7 +4092,7 @@ impl World {
         entity: &Arc<dyn EntityBase>,
         finalized: &mut Vec<Arc<dyn EntityBase>>,
         spawn: impl FnOnce() -> bool,
-    ) {
+    ) -> bool {
         // A jockey can choose an existing chicken. Only a new mount belongs to this batch.
         let mount = entity
             .get_mob()
@@ -4951,12 +4102,13 @@ impl World {
                     .is_none()
             });
         if !spawn() {
-            return;
+            return false;
         }
         if let Some(mount) = mount {
             finalized.push(mount);
         }
         finalized.push(entity.clone());
+        true
     }
 
     fn record_generated_entities(
@@ -4986,16 +4138,13 @@ impl World {
         chunk.finish_generation(batch, records);
     }
 
-    /// Adds a player to the world and broadcasts a join message if enabled.
-    ///
-    /// This function takes a player's UUID and an `Arc<Player>` reference.
-    /// It inserts the player into the world's `current_players` map using the UUID as the key.
-    /// Additionally, it broadcasts a join message to all connected players in the world.
-    ///
-    /// # Arguments
-    ///
-    /// * `player`: An `Arc<Player>` reference to the player object.
+    /// Adds a player unless the world is unloading. Simulated players start tracking here
+    /// because they skip the normal login sequence.
     pub fn add_player(&self, player: &Arc<Player>) -> Result<(), String> {
+        let _arrival = self
+            .transfers
+            .try_acquire()
+            .map_err(|_| "World is unloading")?;
         self.insert_player(player);
         // Entity tracking starts in the spawn path, after the tab list reached viewers.
         if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
@@ -5134,47 +4283,75 @@ impl World {
                 .is_some()
     }
 
-    /// Sends the centre chunk ahead of the teleport and records it as held.
+    /// Sends the center chunk before teleporting the player. A teleport from a packet
+    /// callback leaves the new center for the next batch.
     pub async fn send_center_chunk(&self, player: &Player) -> bool {
-        let ClientPlatform::Java(java_client) = player.client.as_ref() else {
+        let Some(client) = player.client.java() else {
             return true;
         };
-        let center_chunk = player.get_entity().chunk_pos.load();
-        let epoch = player.chunk_send_epoch.load(Ordering::Relaxed);
-        let Some(chunk) = self
-            .level
-            .try_get_or_fetch_chunk(center_chunk, Arc::clone)
-            .await
+        let connection = client.player.load_full();
+        let Some(owner) = connection
+            .as_ref()
+            .as_ref()
+            .filter(|owner| std::ptr::eq(owner.as_ref(), player))
         else {
-            player.kick(
-                crate::net::DisconnectReason::Kicked,
-                &TextComponent::text("Could not load the destination chunk."),
-            );
             return false;
         };
-        // A cancelled or deferred center send keeps the chunk pending. The batch path
-        // fires `ChunkSend` again and parks the chunk for a later retry if cancelled there.
-        // During a world transfer, a packet callback can need one of the
-        // same regions. Let the regular chunk sender handle the center chunk
-        // after the transfer releases them.
-        if pumpkin_scheduler::RegionContext::current().is_none()
-            && java_client
-                .send_chunks(&[chunk])
-                .await
-                .sent
-                .contains(&center_chunk)
+        let Some(center) = CenterChunkReservation::reserve_if_idle(owner) else {
+            return std::ptr::eq(player.world().as_ref(), self);
+        };
+        center.send(self).await
+    }
+
+    async fn send_login_position(
+        &self,
+        player: &Arc<Player>,
+        server: &Server,
+        position: Vector3<f64>,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        let visit = player.world_visit();
+        let epoch = player.chunk_send_epoch.load(Relaxed);
+        chunker::update_position(player);
+        let center = player.get_entity().chunk_pos.load();
+        let accepted = self.send_center_chunk(player).await;
+        if player.client.closed()
+            || server.stop_token.is_cancelled()
+            || player.world_visit() != visit
+            || !std::ptr::eq(player.world().as_ref(), self)
         {
-            let mut sender = player
-                .chunk_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A world change resets the sender under this lock, after bumping the epoch,
-            // so the chunk of the old world is not recorded in the new world's sender
-            if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
-                sender.mark_sent_out_of_band(center_chunk);
-            }
+            return false;
         }
-        true
+        if player.chunk_send_epoch.load(Relaxed) == epoch {
+            if !accepted {
+                return false;
+            }
+            debug!("Sending player teleport to {}", player.gameprofile.name);
+            player.request_teleport(position, yaw, pitch);
+        }
+        // A plugin can redirect every send. Update the view without retrying the teleport.
+        if player.watched_section.load().center != player.get_entity().chunk_pos.load() {
+            chunker::update_position(player);
+        }
+        self.pair_login_chunk(player, center).await && player.world_visit() == visit
+    }
+
+    // The center arrives before the first batch, so pairing must wait for pending moves.
+    async fn pair_login_chunk(&self, player: &Arc<Player>, center: ChunkPos) -> bool {
+        let world = player.world();
+        if !std::ptr::eq(world.as_ref(), self) {
+            return false;
+        }
+        if player
+            .chunk_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_chunk_ready(&center)
+        {
+            Player::pair_delivered_chunks(&world, player.clone(), vec![center]).await;
+        }
+        !player.client.closed() && entity_tracker::TrackingBatch::current_player(self, player)
     }
 
     /// Must only be called after the player's own `CLogin` packet has been sent.
@@ -5210,10 +4387,6 @@ impl World {
         if !left_credits && let Some(ref player) = removed_player {
             self.entity_tracker
                 .remove_entity(player.as_ref() as &dyn EntityBase, self);
-            self.broadcast_editioned(
-                &CRemoveEntities::new(&[player.entity_id().into()]),
-                &CRemoveActor::new(VarLong(i64::from(player.entity_id()))),
-            );
         }
         if let Some(ref player) = removed_player {
             if fire_event {
@@ -5321,10 +4494,11 @@ impl World {
             Self::TAB_LIST_ADD_FLAGS
         };
 
+        let current = server.player_list_membership();
         let entries: Vec<_> = players
             .iter()
             .zip(&actions)
-            .filter(|(player, _)| server.is_player_list_entry_current(player))
+            .filter(|(player, _)| current(player))
             .map(|(player, actions)| java::client::play::Player {
                 uuid: player.gameprofile.id,
                 actions,
@@ -5404,7 +4578,7 @@ impl World {
             let mut new_list = (**current_list).clone();
             removed = new_list
                 .iter()
-                .position(|p| p.gameprofile.id == player.gameprofile.id)
+                .position(|p| std::ptr::eq(p.as_ref(), player))
                 .map(|pos| new_list.remove(pos));
             new_list
         });
@@ -5433,10 +4607,6 @@ impl World {
         };
         self.entity_tracker
             .remove_entity(player.as_ref() as &dyn EntityBase, self);
-        self.broadcast_editioned(
-            &CRemoveEntities::new(&[player.entity_id().into()]),
-            &CRemoveActor::new(VarLong(i64::from(player.entity_id()))),
-        );
         true
     }
 
@@ -5489,93 +4659,15 @@ impl World {
         })
     }
 
-    #[expect(clippy::needless_pass_by_value)]
     pub fn spawn_entity_non_save(&self, entity: Arc<dyn EntityBase>) {
-        self.track_spawned_entity(&entity, None);
-    }
-
-    fn track_spawned_entity(&self, entity: &Arc<dyn EntityBase>, spawning: Option<&SpawnState>) {
-        let tracked = self.entity_tracker.register_entity(entity);
-        self.register_entity(entity, spawning);
-        if let Some(tracked) = tracked {
-            self.entity_tracker
-                .pair_entity_viewers(&tracked, entity, self);
-        }
-        self.record_tick_spawn(entity.get_entity().entity_id);
-        self.add_pending_riders(entity);
-    }
-
-    fn register_entity(&self, entity: &Arc<dyn EntityBase>, spawning: Option<&SpawnState>) {
-        let base_entity = entity.get_entity();
-        let state = self.spawn_state.load_full();
-        state.add_entity(self, entity.as_ref());
-
-        let registered = {
-            let _registration = self
-                .entity_registration
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A recount may have replaced the state. Count the entity before
-            // publishing it so removal always has a matching entry to debit.
-            let registered = self.spawn_state.load_full();
-            if !Arc::ptr_eq(&state, &registered) {
-                registered.add_entity(self, entity.as_ref());
-            }
-            // Queue membership before a tick can see the entity in its snapshot.
-            self.regions()
-                .add_member(base_entity.region_member(), || base_entity.chunk_pos.load());
-            self.entities.push(entity, &self.entity_index);
-            registered
-        };
-        // A delayed spawning pass still checks its original local caps and
-        // spawn costs even if the next tick has already counted the world.
-        if let Some(spawning) = spawning
-            && !std::ptr::eq(spawning, state.as_ref())
-            && !std::ptr::eq(spawning, registered.as_ref())
-        {
-            spawning.add_entity(self, entity.as_ref());
-        }
-    }
-
-    /// Records the sequential order of an entity spawned while an entity ticks.
-    fn record_tick_spawn(&self, entity_id: i32) {
-        if let Some(order) = order::next_entity_order() {
-            let mut spawns = self
-                .tick_spawns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            spawns.push((order, entity_id));
-            self.has_tick_spawns.store(true, Ordering::Release);
-        }
-    }
-
-    /// Restore list order before this turn's entities can tick again.
-    /// Other turns can still be spawning, so keep their records and list slots.
-    fn order_tick_spawns(&self, belongs_to_turn: impl Fn(u64) -> bool) {
-        if !self.has_tick_spawns.load(Ordering::Acquire) {
-            return;
-        }
-        let orders: FxHashMap<i32, u64> = {
-            let mut spawns = self
-                .tick_spawns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let orders = spawns
-                .extract_if(.., |(order, _)| belongs_to_turn(*order))
-                .map(|(order, entity_id)| (entity_id, order))
-                .collect();
-            self.has_tick_spawns
-                .store(!spawns.is_empty(), Ordering::Release);
-            orders
-        };
-        if orders.len() < 2 {
-            return;
-        }
-        self.entities.order_spawns(&orders);
+        self.add_entity_silent(entity);
     }
 
     /// Adds the riders a mob queued while being finalized (vanilla `addFreshEntityWithPassengers`).
-    fn add_pending_riders(&self, vehicle: &Arc<dyn EntityBase>) {
+    fn add_pending_riders(&self, vehicle: &Arc<dyn EntityBase>, pairings: &mut PendingPairings) {
+        if vehicle.get_entity().is_removed() {
+            return;
+        }
         let Some(mob) = vehicle.get_mob() else {
             return;
         };
@@ -5591,14 +4683,14 @@ impl World {
                 .is_none()
             {
                 own_vehicle.init_data_tracker();
-                self.add_entity_silent(own_vehicle.clone());
+                self.add_entity_with(own_vehicle.clone(), || true, pairings);
             }
             own_vehicle
                 .get_entity()
                 .add_passenger(own_vehicle.clone(), vehicle.clone());
             for rider in riders {
                 rider.init_data_tracker();
-                self.add_entity_silent(rider.clone());
+                self.add_entity_with(rider.clone(), || true, pairings);
                 own_vehicle
                     .get_entity()
                     .add_passenger(own_vehicle.clone(), rider);
@@ -5606,7 +4698,7 @@ impl World {
         }
         for rider in mob.get_mob_entity().take_pending_riders() {
             rider.init_data_tracker();
-            self.add_entity_silent(rider.clone());
+            self.add_entity_with(rider.clone(), || true, pairings);
             vehicle.get_entity().add_passenger(vehicle.clone(), rider);
         }
     }
@@ -5624,12 +4716,21 @@ impl World {
         entity: Arc<dyn EntityBase>,
         before_spawn: impl FnOnce() -> bool,
     ) -> bool {
+        self.spawn_entity_with_pairings(entity, before_spawn, &mut None)
+    }
+
+    fn spawn_entity_with_pairings(
+        self: &Arc<Self>,
+        entity: Arc<dyn EntityBase>,
+        before_spawn: impl FnOnce() -> bool,
+        pairings: &mut PendingPairings,
+    ) -> bool {
         if !self.allow_entity_spawn(entity.as_ref()) {
             return false;
         }
 
         entity.init_data_tracker();
-        self.add_entity_with(entity, before_spawn)
+        self.add_entity_with(entity, before_spawn, pairings)
     }
 
     fn allow_entity_spawn(self: &Arc<Self>, entity: &dyn EntityBase) -> bool {
@@ -5673,7 +4774,7 @@ impl World {
     }
 
     pub fn add_entity_silent(&self, entity: Arc<dyn EntityBase>) -> bool {
-        self.add_entity_with(entity, || true)
+        self.add_entity_with(entity, || true, &mut None)
     }
 
     #[expect(clippy::needless_pass_by_value)]
@@ -5681,44 +4782,12 @@ impl World {
         &self,
         entity: Arc<dyn EntityBase>,
         before_spawn: impl FnOnce() -> bool,
+        pairings: &mut PendingPairings,
     ) -> bool {
-        let base_entity = entity.get_entity();
-        if base_entity.removed.load(Ordering::Acquire) {
+        if !self.register_claimed_entity(&entity, before_spawn, pairings) {
             return false;
         }
-
-        // Atomically reserve the UUID against concurrent spawns, existing entities, and online
-        // players before touching `spawn_state` or `entity_tracker`. Keeping insertion into
-        // `self.entities` last guarantees `remove_entity` cannot outrun tracker registration.
-        let Some(pending_guard) =
-            self.entity_index
-                .try_claim_entity_uuid(base_entity.entity_uuid, || {
-                    self.entity_index
-                        .has_uuid(&self.entities, base_entity.entity_uuid)
-                        || self
-                            .entity_index
-                            .has_player_uuid(&self.players.load_full(), base_entity.entity_uuid)
-                })
-        else {
-            return false;
-        };
-
-        if !before_spawn() {
-            return false;
-        }
-
-        // The entity stays live-only: it is written to its chunk's saved data on
-        // unload (see `save_entities_by_chunk`), never at spawn, so it can't be both live and
-        // serialized at once (which would double it on the next reload).
-        let tracked = self.entity_tracker.register_entity(&entity);
-        self.register_entity(&entity, None);
-        drop(pending_guard);
-        if let Some(tracked) = tracked {
-            self.entity_tracker
-                .pair_entity_viewers(&tracked, &entity, self);
-        }
-        self.record_tick_spawn(base_entity.entity_id);
-        self.add_pending_riders(&entity);
+        self.add_pending_riders(&entity, pairings);
         true
     }
 
@@ -5743,6 +4812,11 @@ impl World {
             .get_tracked_entity(entity_id)
             .map(|tracked| tracked.entity.clone())
             .or_else(|| self.get_entity_by_id(entity_id));
+        if let Some(current) = &registered
+            && current.get_entity().instance_id != entity.get_entity().instance_id
+        {
+            return false;
+        }
         let entity = registered.as_deref().unwrap_or(entity);
         let base_entity = entity.get_entity();
         if base_entity
@@ -5820,20 +4894,6 @@ impl World {
         chunks
     }
 
-    pub(crate) fn unregister_entity(&self, entity: &dyn EntityBase) {
-        let entity_id = entity.get_entity().entity_id;
-        let registration = self
-            .entity_registration
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.entities.remove_by_id(entity_id, &self.entity_index);
-        self.regions()
-            .remove_member(entity.get_entity().region_member());
-        let state = self.spawn_state.load_full();
-        drop(registration);
-        state.remove_entity(self, entity);
-    }
-
     async fn entity_chunks_for_unload(
         &self,
         chunks_set: &FxHashSet<ChunkPos>,
@@ -5842,8 +4902,6 @@ impl World {
         // required reads before removing it from the registry.
         let mut loaded = FxHashMap::default();
         for &pos in chunks_set {
-            self.waiting_for_terrain
-                .remove_if(&pos, |_, _| !self.level.is_chunk_watched(&pos));
             if let Some(chunk) = self.level.get_entity_chunk_sync(&pos) {
                 loaded.insert(pos, chunk);
             }
@@ -5870,40 +4928,6 @@ impl World {
         loaded
     }
 
-    fn detach_entities_for_unload(&self, chunks: &FxHashSet<ChunkPos>) -> Option<UnloadedEntities> {
-        let _registration = self
-            .entity_registration
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entities_to_remove: Vec<_> = self
-            .entities
-            .load()
-            .iter()
-            .filter_map(|entity| {
-                let pos = saved_chunk_pos(entity.as_ref());
-                chunks.contains(&pos).then(|| (pos, entity.clone()))
-            })
-            .collect();
-        if !self
-            .generated_spawns
-            .can_detach(chunks, &entities_to_remove)
-        {
-            return None;
-        }
-        self.entities.remove_ids(
-            entities_to_remove
-                .iter()
-                .map(|(_, entity)| entity.get_entity().entity_id),
-            &self.entity_index,
-        );
-
-        for (_, entity) in &entities_to_remove {
-            self.regions()
-                .remove_member(entity.get_entity().region_member());
-        }
-        Some((entities_to_remove, self.spawn_state.load_full()))
-    }
-
     pub async fn remove_entities_in_chunks(
         self: &Arc<Self>,
         chunks: impl IntoIterator<Item = impl std::borrow::Borrow<Vector2<i32>>>,
@@ -5919,6 +4943,9 @@ impl World {
             .into_iter()
             .map(|c| *c.borrow())
             .filter(|pos| {
+                // A simulation ticket can keep the chunk loaded after its last viewer leaves.
+                self.watched_entities
+                    .remove_if(pos, |_, _| !self.level.is_chunk_watched(pos));
                 !self.retain_ticking_entities(*pos, &active) && !self.level.is_chunk_retained(pos)
             })
             .collect();
@@ -7768,22 +6795,7 @@ impl World {
         }
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
-        let block_entity_nbt = block_entity.chunk_data_nbt();
-        let pending_nbt = Self::pending_block_entity_nbt(
-            block_entity.as_ref(),
-            block_pos,
-            block_entity_nbt.as_ref(),
-        );
-
-        self.broadcast_block_entity_update(chunk_pos, block_pos, block_entity.as_ref());
-
         let state = self.get_block_state(&block_pos);
-        if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
-            .or_else(|| block_entity.bedrock_block_actor_data(state.id))
-        {
-            self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
-        }
-
         // Track after the insert: the moving block tick drops tracked positions it can't find.
         let moving = MovingBlocks::is_moving_block(block_entity.as_ref());
         let mut live = self.block_entities.entry(chunk_pos).or_default();
@@ -7791,6 +6803,7 @@ impl World {
         if !heart {
             self.track_ticking_block_entity(chunk_pos, block_pos, &block_entity);
         }
+        let update = block_entity.clone();
         live.insert(block_pos, block_entity);
         if moving {
             self.moving_blocks.track(block_pos);
@@ -7802,39 +6815,26 @@ impl World {
             });
         }
 
-        if let Some(full_nbt) = pending_nbt {
-            self.add_block_entity_nbt(block_pos, &full_nbt);
-        } else {
-            self.level.read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.mark_dirty(true);
-            });
+        if !self.refresh_block_entity_nbt(&update) {
+            return;
+        }
+
+        self.broadcast_block_entity_update(chunk_pos, block_pos, update.as_ref());
+
+        if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
+            .or_else(|| update.bedrock_block_actor_data(state.id))
+        {
+            self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
         }
     }
 
     pub fn add_block_entity_nbt(&self, block_pos: BlockPos, nbt: &NbtCompound) {
-        self.store_block_entity_nbt(block_pos, nbt, None);
-    }
-
-    fn store_block_entity_nbt(
-        &self,
-        block_pos: BlockPos,
-        nbt: &NbtCompound,
-        expected: Option<&Arc<dyn BlockEntity>>,
-    ) {
         let chunk_pos = block_pos.chunk_position();
         self.level.read_chunk_sync(&chunk_pos, |chunk| {
             let mut pending = chunk
                 .pending_block_entities
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A listener or a concurrent removal can detach the entity during serialization.
-            if let Some(expected) = expected
-                && !self
-                    .get_live_block_entity(&block_pos)
-                    .is_some_and(|live| Arc::ptr_eq(&live, expected))
-            {
-                return;
-            }
             pending.insert(block_pos, nbt.clone());
             chunk
                 .block_entity_snapshot_revision
@@ -7874,6 +6874,9 @@ impl World {
                 let removed = remove_live();
                 let removed_pending = pending.remove(block_pos).is_some();
                 if removed.is_some() || removed_pending {
+                    chunk
+                        .block_entity_snapshot_revision
+                        .fetch_add(1, Ordering::Release);
                     self.custom_block_entity_data.remove(block_pos);
                     chunk.mark_dirty(true);
                 }
@@ -7969,21 +6972,70 @@ impl World {
         }
     }
 
+    /// Publishes the latest block entity data for chunk sends without clearing its tick flags.
+    pub(crate) fn publish_dirty_block_entity(&self, entity: &Arc<dyn BlockEntity>) -> bool {
+        !entity.is_dirty()
+            || self.publish_live_block_entity(entity, || {
+                Some(self.serialize_block_entity_nbt(entity.as_ref()))
+            })
+    }
+
     /// Refresh the chunk snapshot without sending a second packet for a queued block update.
-    pub(crate) fn refresh_block_entity_nbt(&self, block_entity: &Arc<dyn BlockEntity>) {
-        let block_pos = block_entity.get_position();
-        let chunk_pos = block_pos.chunk_position();
-        let block_entity_nbt = block_entity.chunk_data_nbt();
-        if let Some(full_nbt) = Self::pending_block_entity_nbt(
-            block_entity.as_ref(),
-            block_pos,
-            block_entity_nbt.as_ref(),
-        ) {
-            self.store_block_entity_nbt(block_pos, &full_nbt, Some(block_entity));
-        } else {
-            self.level.read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.mark_dirty(true);
-            });
+    pub(crate) fn refresh_block_entity_nbt(&self, entity: &Arc<dyn BlockEntity>) -> bool {
+        self.publish_live_block_entity(entity, || {
+            Self::pending_block_entity_nbt(
+                entity.as_ref(),
+                entity.get_position(),
+                entity.chunk_data_nbt().as_ref(),
+            )
+        })
+    }
+
+    fn publish_live_block_entity(
+        &self,
+        entity: &Arc<dyn BlockEntity>,
+        snapshot: impl Fn() -> Option<NbtCompound>,
+    ) -> bool {
+        let pos = entity.get_position();
+        let chunk_pos = pos.chunk_position();
+        let Some(chunk) = self.level.read_chunk_sync(&chunk_pos, Arc::clone) else {
+            return false;
+        };
+        loop {
+            // Serialization can call back into the world. Release the map locks and check the
+            // revision afterward to avoid overwriting a newer snapshot.
+            let revision = chunk.block_entity_snapshot_revision.load(Ordering::Acquire);
+            let nbt = snapshot();
+            let Some(loaded) = self.level.loaded_chunks.get(&chunk_pos) else {
+                return false;
+            };
+            if !Arc::ptr_eq(loaded.value(), &chunk) {
+                return false;
+            }
+            let mut pending = chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = self.block_entities.get(&chunk_pos) else {
+                return false;
+            };
+            if !live
+                .get(&pos)
+                .is_some_and(|current| Arc::ptr_eq(current, entity))
+            {
+                return false;
+            }
+            if chunk.block_entity_snapshot_revision.load(Ordering::Relaxed) != revision {
+                continue;
+            }
+            if let Some(nbt) = nbt {
+                pending.insert(pos, nbt);
+                chunk
+                    .block_entity_snapshot_revision
+                    .fetch_add(1, Ordering::Release);
+            }
+            chunk.mark_dirty(true);
+            return true;
         }
     }
 
@@ -8017,9 +7069,10 @@ impl World {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
 
+        if !self.refresh_block_entity_nbt(block_entity) {
+            return;
+        }
         self.broadcast_block_entity_update(chunk_pos, block_pos, block_entity.as_ref());
-
-        self.refresh_block_entity_nbt(block_entity);
         let state = self.get_block_state(&block_pos);
         if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
             .or_else(|| block_entity.bedrock_block_actor_data(state.id))
@@ -8105,230 +7158,6 @@ impl World {
         if let Some(server) = self.server.upgrade() {
             server.plugin_manager.fire(&server, event).await;
         }
-    }
-
-    async fn save_forced_chunks(&self) {
-        let forced_chunks = self
-            .forced_chunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let folder = self.level.level_folder.dim_folder.clone();
-        match tokio::task::spawn_blocking(move || {
-            pumpkin_world::world_info::data_files::write_forced_chunks(&folder, forced_chunks)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("Failed to save forced chunks: {error}"),
-            Err(error) => warn!("Failed to save forced chunks: {error}"),
-        }
-    }
-
-    async fn snapshot_entities(
-        &self,
-        save_all_entities: bool,
-        arena: &[Vector2<i32>],
-    ) -> Result<(), String> {
-        if !save_all_entities && arena.is_empty() {
-            return Ok(());
-        }
-        let positions: FxHashSet<_> = arena.iter().copied().collect();
-        let live_chunks = || {
-            if save_all_entities {
-                self.level.snapshot_live_entity_chunks()
-            } else {
-                positions
-                    .iter()
-                    .filter_map(|pos| {
-                        let chunk = self.level.get_entity_chunk_sync(pos)?;
-                        let revision = chunk.live_revision()?;
-                        Some((*pos, (chunk, revision)))
-                    })
-                    .collect()
-            }
-        };
-        // A plugin can request a save from inside activation, so waiting for
-        // the activating chunk here could wait on the caller itself.
-        for attempt in 0..2 {
-            let live = live_chunks();
-            let entities = self.entities.load_full();
-            // A previously dormant chunk may have finished registration
-            // between the two reads, even if none of its entities survived.
-            if live_chunks().keys().any(|pos| !live.contains_key(pos)) {
-                continue;
-            }
-            let arena_entities;
-            let selected = if save_all_entities {
-                entities.as_slice()
-            } else {
-                arena_entities = entities
-                    .iter()
-                    .filter(|entity| positions.contains(&saved_chunk_pos(entity.as_ref())))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                arena_entities.as_slice()
-            };
-            if self
-                .save_entities_by_chunk(selected, &live, save_all_entities)
-                .await?
-            {
-                return Ok(());
-            }
-            if attempt == 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-        Err("Entity chunks changed during both save attempts".into())
-    }
-
-    async fn snapshot_dragon_fight(
-        &self,
-        save_all_entities: bool,
-    ) -> Result<Option<NbtCompound>, String> {
-        let Some(mutex) = &self.dragon_fight else {
-            self.snapshot_entities(save_all_entities, &[]).await?;
-            return Ok(None);
-        };
-        let lock = || {
-            mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        // A crystal removal can invalidate the first snapshot. Retry once for the
-        // aborted ritual, but never wait on a plugin that is itself calling save-all.
-        for _ in 0..2 {
-            let (revision, data, arena) = {
-                let fight = lock();
-                if fight.arena_updates != 0 {
-                    return Err("Dragon arena update in progress".into());
-                }
-                let arena = if fight.is_respawning() || fight.arena_revision != 0 {
-                    fight.arena_chunks().collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                (fight.arena_revision, fight.save(), arena)
-            };
-            self.snapshot_entities(save_all_entities, &arena).await?;
-            if !arena.is_empty() {
-                self.level
-                    .save_chunk_snapshot(&arena)
-                    .await
-                    .map_err(|err| format!("Failed to save dragon arena: {err}"))?;
-            }
-            let mut fight = lock();
-            if fight.arena_revision == revision && fight.arena_updates == 0 {
-                fight.arena_revision = 0;
-                if !fight.is_respawning() {
-                    fight.respawn_crystals.clear();
-                }
-                return Ok(Some(data));
-            }
-        }
-        Err("Dragon arena changed during save".into())
-    }
-
-    async fn save_dimension_data(&self, save_all_entities: bool) -> Result<(), String> {
-        self.write_dimension_data(save_all_entities).await?;
-        if self.dragon_fight.is_none()
-            && self.dimension.minecraft_name == Dimension::THE_END.minecraft_name
-        {
-            return Err("Dragon fight disabled because its save could not be loaded".into());
-        }
-        Ok(())
-    }
-
-    async fn write_dimension_data(&self, save_all_entities: bool) -> Result<(), String> {
-        let _save_guard = self.dimension_data_save_lock.lock().await;
-        let raids_data = {
-            let _raids_tick = self
-                .raids_tick_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.raids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .to_save_data()
-        };
-        let snapshot = self.snapshot_dragon_fight(save_all_entities).await;
-        let folder = self.level.level_folder.dim_folder.clone();
-        tokio::task::spawn_blocking(move || {
-            let raids = pumpkin_world::world_info::data_files::write_raids(&folder, &raids_data)
-                .map_err(|err| format!("Failed to save raids: {err}"));
-            if let Some(data) = snapshot? {
-                pumpkin_world::world_info::data_files::write_saved_data(
-                    &folder,
-                    dragon_fight::SAVE_FILE,
-                    data,
-                )
-                .map_err(|err| format!("Failed to save dragon fight: {err}"))?;
-            }
-            raids
-        })
-        .await
-        .map_err(|err| format!("Dimension save task failed: {err}"))?
-    }
-
-    pub async fn save(&self) -> Result<(), String> {
-        self.save_forced_chunks().await;
-        let result = self.save_dimension_data(true).await;
-
-        let chunks: Vec<Vector2<i32>> = self
-            .block_entities
-            .iter()
-            .map(|chunk_block_entities| *chunk_block_entities.key())
-            .collect();
-        for chunk_pos in chunks {
-            self.save_block_entities(chunk_pos);
-        }
-
-        if let Ok(mut portal_poi) = self.portal_poi.try_lock()
-            && let Err(error) = portal_poi.save_all()
-        {
-            error!("Failed to save POI: {error}");
-        }
-
-        let custom_result = {
-            let custom_data = self
-                .custom_data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if custom_data.is_empty() {
-                Ok(())
-            } else {
-                let custom_data_path = self
-                    .level
-                    .level_folder
-                    .root_folder
-                    .join("pumpkin_custom_data.nbt");
-                pumpkin_nbt::Nbt::from(custom_data.clone())
-                    .try_write()
-                    .map_err(|e| format!("Failed to serialize world custom data: {e}"))
-                    .and_then(|bytes| {
-                        std::fs::write(custom_data_path, bytes)
-                            .map_err(|e| format!("Failed to save world custom data: {e}"))
-                    })
-            }
-        };
-
-        self.level
-            .should_save
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.level.level_channel.notify();
-
-        if let Err(err) = &custom_result {
-            error!("{err}");
-        }
-        result?;
-        custom_result?;
-        let save_event = crate::plugin::api::events::world::world_save::WorldSaveEvent::new(
-            format!("{:?}", self.dimension),
-        );
-        if let Some(server) = self.server.upgrade() {
-            server.plugin_manager.fire(&server, save_event).await;
-        }
-        Ok(())
     }
 
     pub fn set_custom_data(&self, namespace: &str, key: &str, value: pumpkin_nbt::tag::NbtTag) {

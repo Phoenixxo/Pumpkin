@@ -19,6 +19,8 @@ use thiserror::Error;
 pub mod format;
 pub mod io;
 pub mod palette;
+pub mod revision;
+use revision::SnapshotLock;
 
 // TODO
 pub const CHUNK_WIDTH: usize = BlockPalette::SIZE;
@@ -164,18 +166,18 @@ pub struct StructureSpawnBounds {
 pub struct ChunkData {
     pub section: ChunkSections,
     /// See `https://minecraft.wiki/w/Heightmap` for more info
-    pub heightmap: std::sync::Mutex<ChunkHeightmaps>,
+    pub heightmap: SnapshotLock<std::sync::Mutex<ChunkHeightmaps>>,
     pub x: i32,
     pub z: i32,
     pub block_ticks: ChunkTickScheduler<&'static Block>,
     pub fluid_ticks: ChunkTickScheduler<&'static Fluid>,
     /// Incremented under the pending block entities lock when new live snapshots are installed.
     pub block_entity_snapshot_revision: AtomicU64,
-    pub pending_block_entities: std::sync::Mutex<FxHashMap<BlockPos, NbtCompound>>,
+    pub pending_block_entities: SnapshotLock<std::sync::Mutex<FxHashMap<BlockPos, NbtCompound>>>,
     // Shared with proto-chunk rebuilds so relighting cannot replay consumed spawns.
     pub(crate) generation_entities:
         Arc<std::sync::Mutex<crate::generation::entity::GenerationBatch>>,
-    pub light_engine: std::sync::Mutex<ChunkLight>,
+    pub light_engine: SnapshotLock<std::sync::Mutex<ChunkLight>>,
     pub light_populated: AtomicBool,
     pub status: ChunkStatus,
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
@@ -246,11 +248,10 @@ impl ChunkEntityData {
 /// - Subchunks: 24 separate subchunks are stored.
 pub struct ChunkSections {
     pub count: usize,
-    pub block_sections: RwLock<Box<[BlockPalette]>>,
-    block_revision: AtomicU64,
+    pub block_sections: SnapshotLock<RwLock<Box<[BlockPalette]>>>,
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: RandomTickMask,
-    pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    pub biome_sections: SnapshotLock<RwLock<Box<[BiomePalette]>>>,
     pub min_y: i32,
 }
 
@@ -594,11 +595,11 @@ impl ChunkSections {
 
         Self {
             count: num_sections,
-            block_sections: RwLock::new(block_sections),
-            block_revision: AtomicU64::new(0),
+            block_sections: RwLock::new(block_sections).into(),
+
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_sections),
+            biome_sections: RwLock::new(biome_sections).into(),
             min_y,
         }
     }
@@ -620,11 +621,11 @@ impl ChunkSections {
 
         Self {
             count,
-            block_sections: RwLock::new(block_sections),
-            block_revision: AtomicU64::new(0),
+            block_sections: RwLock::new(block_sections).into(),
+
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_sections),
+            biome_sections: RwLock::new(biome_sections).into(),
             min_y,
         }
     }
@@ -632,7 +633,7 @@ impl ChunkSections {
     /// Identifies block changes within this chunk's lifetime, including between saves.
     #[must_use]
     pub fn block_revision(&self) -> u64 {
-        self.block_revision.load(Ordering::Acquire)
+        self.block_sections.revision()
     }
 
     #[must_use]
@@ -800,16 +801,15 @@ impl ChunkSections {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(section) = sections.get_mut(section_index) {
-            if !condition(section.get(relative_x, relative_y, relative_z)) {
+        if let Some(section) = sections.get(section_index) {
+            let replaced_block_state_id = section.get(relative_x, relative_y, relative_z);
+            if !condition(replaced_block_state_id) {
                 return None;
             }
-            let replaced_block_state_id =
-                section.set(relative_x, relative_y, relative_z, block_state_id);
             if replaced_block_state_id == block_state_id {
                 return Some(replaced_block_state_id);
             }
-            self.block_revision.fetch_add(1, Ordering::Release);
+            sections[section_index].set(relative_x, relative_y, relative_z, block_state_id);
 
             if (has_random_ticks(block_state_id) || has_random_ticking_fluid(block_state_id))
                 && random_tick_sections_guard.is_none()
@@ -853,6 +853,12 @@ impl ChunkSections {
         None
     }
 
+    /// Tracks biome changes that can affect the edges of neighbouring chunks.
+    #[must_use]
+    pub fn biome_revision(&self) -> u64 {
+        self.biome_sections.revision()
+    }
+
     pub fn set_relative_biome(
         &self,
         relative_x: usize,
@@ -865,13 +871,14 @@ impl ChunkSections {
 
         let section_index = relative_y / BiomePalette::SIZE;
         let relative_y = relative_y % BiomePalette::SIZE;
-        if let Some(section) = self
+        let mut sections = self
             .biome_sections
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(section_index)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(section) = sections.get(section_index)
+            && section.get(relative_x, relative_y, relative_z) != biome_id
         {
-            section.set(relative_x, relative_y, relative_z, biome_id);
+            sections[section_index].set(relative_x, relative_y, relative_z, biome_id);
         }
     }
 
@@ -947,15 +954,15 @@ impl ChunkData {
     pub fn empty(x: i32, z: i32) -> Self {
         Self {
             section: ChunkSections::new(24, -64),
-            heightmap: std::sync::Mutex::new(ChunkHeightmaps::default()),
+            heightmap: std::sync::Mutex::new(ChunkHeightmaps::default()).into(),
             x,
             z,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
             block_entity_snapshot_revision: AtomicU64::new(0),
-            pending_block_entities: std::sync::Mutex::new(FxHashMap::default()),
+            pending_block_entities: std::sync::Mutex::new(FxHashMap::default()).into(),
             generation_entities: Arc::default(),
-            light_engine: std::sync::Mutex::new(ChunkLight::default()),
+            light_engine: std::sync::Mutex::new(ChunkLight::default()).into(),
             light_populated: std::sync::atomic::AtomicBool::new(false),
             status: ChunkStatus::Full,
             blending_data: None,
@@ -1098,7 +1105,6 @@ impl ChunkData {
         }
 
         if modified {
-            self.section.block_revision.fetch_add(1, Ordering::Release);
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
