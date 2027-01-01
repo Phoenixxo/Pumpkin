@@ -926,6 +926,38 @@ impl JavaClient {
         self.writer_in_transform.load(Ordering::Acquire)
     }
 
+    pub(super) fn enqueue_center(
+        &self,
+        data: Bytes,
+        frame: &Arc<ChunkFrame>,
+        current: impl FnOnce() -> bool,
+    ) -> (Enqueued, Option<Enqueued>) {
+        let start = if self.version.load() >= JavaMinecraftVersion::V_1_20_2 {
+            let Some(start) = self.try_enqueue_chunk_batch_start() else {
+                return (Enqueued::Dropped, None);
+            };
+            Some(start)
+        } else {
+            None
+        };
+        let result = self.try_enqueue_tracked(
+            data,
+            start
+                .as_ref()
+                .map(|start| ChunkBatchPacket::Chunk(start.clone())),
+            Some(frame),
+            true,
+            current,
+        );
+        let end = start.map(|start| {
+            self.try_enqueue_chunk_batch_end(
+                &start,
+                u16::from(!matches!(result, Enqueued::Dropped)),
+            )
+        });
+        (result, end)
+    }
+
     fn try_enqueue_tracked(
         &self,
         data: Bytes,
@@ -1860,6 +1892,7 @@ mod tests {
     #[derive(Default)]
     struct StallChunkBatch {
         saw_chunk: AtomicBool,
+        cancel_end: bool,
         entered: Notify,
         resume: Notify,
     }
@@ -1871,12 +1904,16 @@ mod tests {
             event: &'a mut PacketSentEvent,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                if event.packet_id == CChunkBatchEnd::to_id(CURRENT_MC_VERSION)
+                let end = event.packet_id == CChunkBatchEnd::to_id(CURRENT_MC_VERSION);
+                if end
                     || (event.packet_id == CChunkData::to_id(CURRENT_MC_VERSION)
                         && self.saw_chunk.swap(true, Ordering::Relaxed))
                 {
                     self.entered.notify_one();
                     self.resume.notified().await;
+                    if end && self.cancel_end {
+                        event.cancelled = true;
+                    }
                 }
             })
         }
@@ -1918,6 +1955,213 @@ mod tests {
             ready?;
         }
         server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_chunk_ack_leaves_the_destination_batch_in_flight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_util::math::vector3::Vector3;
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let source = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let destination = server.create_world("landing".into(), Dimension::OVERWORLD);
+        let (player, mut peer) = java_sound_recipient(&server, &source, "LateAck")?;
+        let center = player.get_entity().chunk_pos.load();
+        source
+            .level
+            .insert_loaded_chunk(center, ChunkData::empty_sync(center.x, center.y));
+        destination
+            .level
+            .insert_loaded_chunk(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        assert!(source.send_center_chunk(&player).await);
+        wait_for_java_packets(&player, &mut peer).await?;
+        player
+            .teleport_world(destination.clone(), Vector3::new(8., 64., 8.), None, None)
+            .await;
+        assert!(Arc::ptr_eq(&player.world(), &destination));
+        assert!(destination.send_center_chunk(&player).await);
+        wait_for_java_packets(&player, &mut peer).await?;
+
+        let client = player.client.java().ok_or("Expected Java client")?;
+        let ack = SChunkBatch {
+            chunks_per_tick: 9.0,
+        };
+        client.handle_chunk_batch(&player, &ack);
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 1);
+        client.handle_chunk_batch(&player, &ack);
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 0);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_batch_end_releases_its_slot_after_a_world_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::regional_server;
+        use pumpkin_util::math::vector3::Vector3;
+
+        let folder = tempfile::tempdir()?;
+        let server = regional_server(&folder).await?;
+        let source = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let destination = server.create_world("landing".into(), Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &source, "CancelledEnd")?;
+        let center = player.get_entity().chunk_pos.load();
+        source
+            .level
+            .insert_loaded_chunk(center, ChunkData::empty_sync(center.x, center.y));
+        destination
+            .level
+            .insert_loaded_chunk(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        source.level.maintain_regions_for([center]).await?;
+        destination
+            .level
+            .maintain_regions_for([Vector2::new(0, 0)])
+            .await?;
+        player.chunk_sender.lock().unwrap().enqueue_chunk(center);
+        let hold = Arc::new(StallChunkBatch {
+            cancel_end: true,
+            ..Default::default()
+        });
+        server
+            .plugin_manager
+            .register_blocking(hold.clone(), EventPriority::Normal, None);
+        let deadline = Duration::from_secs(5);
+        player.tick(&server);
+        timeout(deadline, hold.entered.notified()).await?;
+        timeout(
+            deadline,
+            player.teleport_world(destination.clone(), Vector3::new(8., 64., 8.), None, None),
+        )
+        .await?;
+        assert!(Arc::ptr_eq(&player.world(), &destination));
+        assert!(source.get_player_by_id(player.entity_id()).is_none());
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 1);
+        hold.resume.notify_one();
+        timeout(deadline, async {
+            while player.chunk_sender.lock().unwrap().in_flight_batches != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct HoldCenter {
+        calls: AtomicUsize,
+        entered: Notify,
+        resume: Notify,
+    }
+
+    impl EventRwHandler<ChunkSend> for HoldCenter {
+        fn handle<'a>(&'a self, _: &'a Arc<Server>, _: &'a mut ChunkSend) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enqueued_center_keeps_its_reservation_if_the_waiter_leaves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "CenterReceipt")?;
+        let center = player.get_entity().chunk_pos.load();
+        world
+            .level
+            .insert_loaded_chunk(center, ChunkData::empty_sync(center.x, center.y));
+        player.chunk_sender.lock().unwrap().enqueue_chunk(center);
+        let sent = Arc::new(CountChunkSend::default());
+        let hold = Arc::new(StallChunkBatch {
+            saw_chunk: AtomicBool::new(true),
+            cancel_end: true,
+            ..Default::default()
+        });
+        server
+            .plugin_manager
+            .register_blocking(sent.clone(), EventPriority::Normal, None);
+        server
+            .plugin_manager
+            .register_blocking(hold.clone(), EventPriority::Normal, None);
+        let mut send = Box::pin(world.send_center_chunk(&player));
+        let deadline = Duration::from_secs(3);
+        tokio::select! {
+            result = &mut send => panic!("center finished before the writer: {result}"),
+            entered = timeout(deadline, hold.entered.notified()) => entered?,
+        }
+        drop(send);
+        player.tick(&server);
+        hold.resume.notify_one();
+        timeout(deadline, hold.entered.notified()).await?;
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 1);
+        timeout(deadline, async {
+            while !player.chunk_sender.lock().unwrap().is_chunk_ready(&center) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        hold.resume.notify_one();
+        timeout(deadline, async {
+            while player.chunk_sender.lock().unwrap().in_flight_batches != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        player.tick(&server);
+        assert_eq!(sent.0.load(Ordering::Relaxed), 1);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tick_cannot_repeat_a_center_send_and_can_retry_after_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancel in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let server = server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            let (player, _peer) = java_sound_recipient(&server, &world, "CenterHold")?;
+            let center = player.get_entity().chunk_pos.load();
+            world
+                .level
+                .insert_loaded_chunk(center, ChunkData::empty_sync(center.x, center.y));
+            player.chunk_sender.lock().unwrap().enqueue_chunk(center);
+            let handler = Arc::new(HoldCenter::default());
+            server
+                .plugin_manager
+                .register_blocking(handler.clone(), EventPriority::Normal, None);
+            let send = tokio::spawn({
+                let world = world.clone();
+                let player = player.clone();
+                async move { world.send_center_chunk(&player).await }
+            });
+            let deadline = Duration::from_secs(3);
+            timeout(deadline, handler.entered.notified()).await?;
+            player.tick(&server);
+            assert_eq!(handler.calls.load(Ordering::Relaxed), 1);
+            if cancel {
+                send.abort();
+                assert!(send.await.unwrap_err().is_cancelled());
+            } else {
+                handler.resume.notify_one();
+                assert!(timeout(deadline, send).await??);
+            }
+            player.tick(&server);
+            assert_eq!(
+                handler.calls.load(Ordering::Relaxed),
+                1 + usize::from(cancel)
+            );
+            assert!(player.chunk_sender.lock().unwrap().is_chunk_ready(&center));
+            server.shutdown().await;
+        }
         Ok(())
     }
 
@@ -1972,6 +2216,98 @@ mod tests {
         handler.cancel_chunk.store(false, Ordering::Relaxed);
         timeout(deadline, world.send_center_chunk(&player)).await?;
         assert!(player.chunk_sender.lock().unwrap().is_chunk_sent(&center));
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 0);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_center_batch_still_needs_its_own_ack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, mut peer) = java_sound_recipient(&server, &world, "EmptyCenter")?;
+        let pos = player.get_entity().chunk_pos.load();
+        world
+            .level
+            .insert_loaded_chunk(pos, ChunkData::empty_sync(pos.x, pos.y));
+        let handler = Arc::new(CenterChunkHandler {
+            entered: Notify::new(),
+            resume: Notify::new(),
+            cancel_chunk: AtomicBool::new(true),
+        });
+        server
+            .plugin_manager
+            .register_blocking(handler, EventPriority::Normal, None);
+        assert!(world.send_center_chunk(&player).await);
+        wait_for_java_packets(&player, &mut peer).await?;
+        let accepted = {
+            let mut sender = player.chunk_sender.lock().unwrap();
+            assert!(!sender.is_chunk_sent(&pos));
+            assert_eq!(sender.in_flight_batches, 1);
+            [
+                sender.on_batch_acknowledged(9.0),
+                sender.on_batch_acknowledged(9.0),
+            ]
+        };
+        assert_eq!(accepted, [true, false]);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_center_is_sent_once_and_a_replacement_is_sent_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "CenterOffer")?;
+        let pos = player.get_entity().chunk_pos.load();
+        player
+            .watched_section
+            .store(pumpkin_world::cylindrical_chunk_iterator::Cylindrical::new(
+                pos,
+                std::num::NonZero::new(3).unwrap(),
+            ));
+        player.chunk_sender.lock().unwrap().enqueue_chunk(pos);
+        let sends = Arc::new(CountChunkSend::default());
+        server
+            .plugin_manager
+            .register_blocking(sends.clone(), EventPriority::Normal, None);
+        let first = ChunkData::empty_sync(pos.x, pos.y);
+        world.level.insert_loaded_chunk(pos, first.clone());
+        world.level.chunk_listener.process_new_chunk(pos, &first);
+        assert!(world.send_center_chunk(&player).await);
+        assert_eq!(player.chunk_sender.lock().unwrap().in_flight_batches, 1);
+        player.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
+        player.tick(&server);
+        assert_eq!(sends.0.load(Ordering::Relaxed), 1);
+        let replacement = ChunkData::empty_sync(pos.x, pos.y);
+        world.level.insert_loaded_chunk(pos, replacement.clone());
+        world
+            .level
+            .chunk_listener
+            .process_new_chunk(pos, &replacement);
+        player.tick(&server);
+        assert_eq!(sends.0.load(Ordering::Relaxed), 1);
+        assert!(
+            player
+                .chunk_sender
+                .lock()
+                .unwrap()
+                .on_batch_acknowledged(9.0)
+        );
+        player.tick(&server);
+        assert_eq!(sends.0.load(Ordering::Relaxed), 2);
+        world.level.chunk_listener.process_new_chunk(pos, &first);
+        player
+            .chunk_sender
+            .lock()
+            .unwrap()
+            .on_batch_acknowledged(9.0);
+        player.tick(&server);
+        assert_eq!(sends.0.load(Ordering::Relaxed), 2);
         server.shutdown().await;
         Ok(())
     }

@@ -231,6 +231,7 @@ impl World {
         server: &Server,
         player: &Arc<Player>,
         route: RegionRoute,
+        terrain_deadline: Option<std::time::Instant>,
     ) -> bool {
         let turn = PlayerTurn::new(0, player.clone());
         if !turn.active(self, false)
@@ -242,7 +243,7 @@ impl World {
         {
             return false;
         }
-        player.tick(server);
+        player.tick_with_chunk_deadline(server, terrain_deadline);
         true
     }
 

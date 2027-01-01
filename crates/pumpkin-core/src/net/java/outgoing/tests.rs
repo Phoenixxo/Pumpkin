@@ -35,6 +35,61 @@ fn limited_client(capacity: usize) -> JavaClient {
     client
 }
 
+#[tokio::test]
+async fn a_chunk_waiting_for_its_queue_cannot_undo_a_newer_update() {
+    use crate::net::{
+        ClientPlatform,
+        chunk_sender::{ChunkSender, PreparedBatch, PreparedChunk},
+    };
+    use pumpkin_util::{math::vector2::Vector2, version::JavaMinecraftVersion};
+    use pumpkin_world::chunk::ChunkData;
+    let position = Vector2::new(0, 0);
+    let chunk = ChunkData::empty_sync(0, 0);
+    let batch = PreparedBatch {
+        chunks: vec![PreparedChunk {
+            position,
+            chunk: chunk.clone(),
+        }],
+        loaded_chunks: Arc::default(),
+        biome_zoom_seed: 0,
+        has_skylight: true,
+        offer: 0,
+        epoch_snapshot: 0,
+        // This version sends no batch header, so the chunk itself waits for a queue slot.
+        target_version: JavaMinecraftVersion::V_1_20,
+    };
+    let (client, _peer) = buffered_client();
+    let platform = ClientPlatform::Java(client);
+    let client = platform.java().unwrap();
+    let mut sender = ChunkSender::new();
+    sender.enqueue_chunk(position);
+    let mut cache = rustc_hash::FxHashMap::default();
+    let encoded = ChunkSender::encode_batch(&batch, &mut cache);
+    assert_eq!(encoded.len(), 1);
+    let committed = std::thread::scope(|scope| {
+        let waiting = client.tick_packets.with_buffer(|_| {
+            let posted = scope.spawn(|| sender.commit_batch(&batch, &encoded, &platform, 0));
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while client.pending_bytes.load(Ordering::Acquire) == 0 {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            chunk
+                .block_entity_snapshot_revision
+                .fetch_add(1, Ordering::Release);
+            posted
+        });
+        waiting.join().unwrap()
+    });
+    assert!(committed.sent.is_empty() && committed.awaiting.is_empty());
+    assert_eq!(client.pending_bytes.load(Ordering::Acquire), 0);
+    let next = ChunkSender::encode_batch(&batch, &mut cache);
+    assert_eq!(
+        sender.commit_batch(&batch, &next, &platform, 0).sent,
+        [position]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_observer_has_a_bounded_queue_even_for_tiny_packets() {
     let (mut client, _peer) = buffered_client();

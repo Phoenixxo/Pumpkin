@@ -48,7 +48,7 @@ use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
 use std::{collections::HashMap, sync::atomic::Ordering};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 pub mod chunks;
 pub use chunks::{chunker, generation_cache};
@@ -98,7 +98,10 @@ use crate::{
         r#type::{load_entity_from_nbt, load_static_entity_from_nbt, self_and_passengers},
     },
     error::PumpkinError,
-    net::{ClientPlatform, bedrock::BedrockClient, java::JavaClient},
+    net::{
+        ClientPlatform, bedrock::BedrockClient, chunk_sender::CenterChunkReservation,
+        java::JavaClient,
+    },
     plugin::{
         block::block_break::BlockBreakEvent,
         player::{
@@ -222,7 +225,7 @@ const BLOCK_EVENT_RANGE: f64 = 64.0;
 const PRECIPITATION_CHANCE: i64 = 48;
 pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 
-const fn bedrock_dimension_id(dimension: &Dimension) -> i32 {
+pub(crate) const fn bedrock_dimension_id(dimension: &Dimension) -> i32 {
     match dimension.minecraft_name.as_bytes() {
         b"minecraft:the_nether" => 1,
         b"minecraft:the_end" => 2,
@@ -613,8 +616,8 @@ pub struct World {
     ticking_block_entities:
         DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>, FxBuildHasher>,
     pending_activation: crossbeam::queue::SegQueue<ChunkPos>,
-    /// Players waiting for terrain under their existing chunk tickets.
-    waiting_for_terrain: DashMap<ChunkPos, FxHashMap<Uuid, Weak<Player>>>,
+    /// Chunks waiting for entity data, terrain or a region tick.
+    watched_entities: DashMap<ChunkPos, chunks::activation::EntityChunkWatch, FxBuildHasher>,
     /// Moving blocks, for their tick order and collisions.
     pub(crate) moving_blocks: redstone::moving_blocks::MovingBlocks,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
@@ -856,7 +859,7 @@ impl World {
             block_entities: DashMap::default(),
             ticking_block_entities: DashMap::default(),
             pending_activation: crossbeam::queue::SegQueue::new(),
-            waiting_for_terrain: DashMap::new(),
+            watched_entities: DashMap::default(),
             moving_blocks: redstone::moving_blocks::MovingBlocks::default(),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             generation_retries: crossbeam::queue::SegQueue::new(),
@@ -1918,8 +1921,6 @@ impl World {
     }
 
     fn serialize_block_entity_nbt(&self, block_entity: &dyn BlockEntity) -> NbtCompound {
-        // Clear dirty before reading live state so a concurrent mutation isn't lost.
-        block_entity.clear_dirty();
         let mut nbt = NbtCompound::new();
         block_entity.write_internal(&mut nbt);
         if let Some(custom_data) = self
@@ -1944,6 +1945,8 @@ impl World {
                 .iter()
                 .map(|entity| {
                     let entity = entity.as_ref();
+                    // Clear first so changes made during serialization stay dirty.
+                    entity.clear_dirty();
                     (
                         entity.get_position(),
                         entity,
@@ -2417,6 +2420,9 @@ impl World {
                 let Some(block_entity) = self.get_block_entity(block_pos) else {
                     continue;
                 };
+                if !self.publish_dirty_block_entity(&block_entity) {
+                    continue;
+                }
                 self.broadcast_block_entity_update(chunk_pos, *block_pos, block_entity.as_ref());
                 if has_bedrock
                     && let Some(data) = block_entity.bedrock_block_actor_data(*block_state_id)
@@ -4416,122 +4422,6 @@ impl World {
     }
 
     // NOTE: This function doesn't actually await on anything, it just spawns two tokio tasks
-    /// IMPORTANT: Chunks have to be non-empty
-    fn spawn_world_entity_chunks(self: &Arc<Self>, player: Arc<Player>, chunks: Vec<Vector2<i32>>) {
-        #[cfg(debug_assertions)]
-        let inst = std::time::Instant::now();
-
-        // Note: `chunks` originates from `Cylindrical::changed_chunks`, which is
-        // already ordered from closest to farthest from center by the precompiled
-        // cylindrical chunk view LUT. No re-sorting needed.
-
-        let mut entity_receiver = self.level.receive_entity_chunks(chunks);
-        let level = self.level.clone();
-        let world = self.clone();
-
-        player.clone().spawn_task(async move {
-            'main: loop {
-                let recv_result = tokio::select! {
-                    () = player.client.await_close_interrupt() => {
-                        debug!("Canceling player packet processing");
-                        None
-                    },
-                    recv_result = entity_receiver.recv() => {
-                        recv_result
-                    }
-                };
-
-                let Some((chunk_weak, _first_load)) = recv_result else {
-                    break;
-                };
-
-                let Some(chunk) = chunk_weak.upgrade() else {
-                    continue;
-                };
-
-                let position = Vector2::new(chunk.x, chunk.z);
-
-                if !level.is_chunk_watched(&position) {
-                    // No longer watched: don't make its entities live. Leave the
-                    // serialized data untouched so the normal unload path persists
-                    // it as-is (nothing went live, so there is nothing to save).
-                    trace!(
-                        "Received entity chunk {:?}, but it is no longer watched; leaving it for the unload path",
-                        &position
-                    );
-                    continue 'main;
-                }
-
-                // Hold the entry while checking publication so a load between
-                // this check and registration cannot miss the waiting player.
-                if !level.is_chunk_loaded(&position) {
-                    let mut waiting = world.waiting_for_terrain.entry(position).or_default();
-                    if !level.is_chunk_loaded(&position) && level.is_chunk_watched(&position) {
-                        waiting.insert(player.gameprofile.id, Arc::downgrade(&player));
-                        continue;
-                    }
-                }
-                world.activate_watched_chunk(&player, &chunk, position).await;
-            }
-
-            #[cfg(debug_assertions)]
-            debug!("Chunks queued after {}ms", inst.elapsed().as_millis());
-        });
-    }
-
-    // ASYNC: A save can hold the activation lock across disk writes. Wait for
-    // it outside the player's region, then recheck the watch and chunk identity.
-    async fn activate_watched_chunk(
-        self: &Arc<Self>,
-        player: &Arc<Player>,
-        chunk: &SyncEntityChunk,
-        position: ChunkPos,
-    ) {
-        loop {
-            let candidate = chunk.clone();
-            let result = self
-                .run_player_chunk_job(
-                    player.clone(),
-                    region::PlayerChunks::Watched(position),
-                    move |world, player, pairings| {
-                        if !world.level.is_chunk_watched(&position)
-                            || !player
-                                .watched_section
-                                .load()
-                                .is_within_distance(position.x, position.y)
-                        {
-                            return false;
-                        }
-                        if let Some(entities) = world.activate_entity_chunk(&candidate) {
-                            for entity in entities {
-                                player.try_restore_vehicle(&entity);
-                            }
-                        } else if candidate.live.load(Ordering::Acquire) {
-                            pairings.apply(&player, &world, |_| true);
-                        } else {
-                            return world.level.read_entity_chunk_sync(&position, |current| {
-                                Arc::ptr_eq(current, &candidate)
-                            }) == Some(true);
-                        }
-                        false
-                    },
-                )
-                .await;
-            match result {
-                Ok(Some(true)) => tokio::select! {
-                    () = player.client.await_close_interrupt() => return,
-                    () = self.level.cancel_token.cancelled() => return,
-                    _guard = chunk.activation_lock.lock() => {}
-                },
-                Err(error) if !error.is_owner_unavailable() => {
-                    warn!("Failed to activate watched entity chunk {position:?}: {error}");
-                    return;
-                }
-                _ => return,
-            }
-        }
-    }
-
     /// Keeps loaded entity chunks in range of non-stopped raids from being evicted while
     /// simulation distance holds their block chunks open outside player view distance.
     pub(crate) fn retain_active_raid_entity_chunks(&self, chunks_to_clean: &mut Vec<Vector2<i32>>) {
@@ -4716,26 +4606,8 @@ impl World {
         let Some(chunk) = self.level.get_entity_chunk_sync(&position) else {
             return Vec::new();
         };
-        if self.level.is_chunk_loaded(&position)
-            && let Some((_, waiting)) = self.waiting_for_terrain.remove(&position)
-            && !waiting.is_empty()
-        {
-            let world = self.clone();
-            let candidate = chunk.clone();
-            self.level.spawn_task(async move {
-                for player in waiting.into_values().filter_map(|weak| weak.upgrade()) {
-                    if world.level.is_chunk_watched(&position)
-                        && player
-                            .watched_section
-                            .load()
-                            .is_within_distance(position.x, position.y)
-                    {
-                        world
-                            .activate_watched_chunk(&player, &candidate, position)
-                            .await;
-                    }
-                }
-            });
+        if self.watched_entities.contains_key(&position) {
+            self.start_activation(position);
         }
         let data = chunk
             .data
@@ -5043,47 +4915,24 @@ impl World {
                 .is_some()
     }
 
-    /// Sends the centre chunk ahead of the teleport and records it as held.
+    /// Sends the center chunk before teleporting the player. A teleport from a packet
+    /// callback leaves the new center for the next batch.
     pub async fn send_center_chunk(&self, player: &Player) -> bool {
-        let ClientPlatform::Java(java_client) = player.client.as_ref() else {
+        let Some(client) = player.client.java() else {
             return true;
         };
-        let center_chunk = player.get_entity().chunk_pos.load();
-        let epoch = player.chunk_send_epoch.load(Ordering::Relaxed);
-        let Some(chunk) = self
-            .level
-            .try_get_or_fetch_chunk(center_chunk, Arc::clone)
-            .await
+        let connection = client.player.load_full();
+        let Some(owner) = connection
+            .as_ref()
+            .as_ref()
+            .filter(|owner| std::ptr::eq(owner.as_ref(), player))
         else {
-            player.kick(
-                crate::net::DisconnectReason::Kicked,
-                &TextComponent::text("Could not load the destination chunk."),
-            );
             return false;
         };
-        // A cancelled or deferred center send keeps the chunk pending. The batch path
-        // fires `ChunkSend` again and parks the chunk for a later retry if cancelled there.
-        // During a world transfer, a packet callback can need one of the
-        // same regions. Let the regular chunk sender handle the center chunk
-        // after the transfer releases them.
-        if pumpkin_scheduler::RegionContext::current().is_none()
-            && java_client
-                .send_chunks(&[chunk])
-                .await
-                .sent
-                .contains(&center_chunk)
-        {
-            let mut sender = player
-                .chunk_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A world change resets the sender under this lock, after bumping the epoch,
-            // so the chunk of the old world is not recorded in the new world's sender
-            if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
-                sender.mark_sent_out_of_band(center_chunk);
-            }
-        }
-        true
+        let Some(center) = CenterChunkReservation::reserve_if_idle(owner) else {
+            return std::ptr::eq(player.world().as_ref(), self);
+        };
+        center.send(self).await
     }
 
     async fn send_login_position(
@@ -5684,8 +5533,6 @@ impl World {
         // required reads before removing it from the registry.
         let mut loaded = FxHashMap::default();
         for &pos in chunks_set {
-            self.waiting_for_terrain
-                .remove_if(&pos, |_, _| !self.level.is_chunk_watched(&pos));
             if let Some(chunk) = self.level.get_entity_chunk_sync(&pos) {
                 loaded.insert(pos, chunk);
             }
@@ -5727,6 +5574,9 @@ impl World {
             .into_iter()
             .map(|c| *c.borrow())
             .filter(|pos| {
+                // A simulation ticket can keep the chunk loaded after its last viewer leaves.
+                self.watched_entities
+                    .remove_if(pos, |_, _| !self.level.is_chunk_watched(pos));
                 !self.retain_ticking_entities(*pos, &active) && !self.level.is_chunk_retained(pos)
             })
             .collect();
@@ -7576,22 +7426,7 @@ impl World {
         }
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
-        let block_entity_nbt = block_entity.chunk_data_nbt();
-        let pending_nbt = Self::pending_block_entity_nbt(
-            block_entity.as_ref(),
-            block_pos,
-            block_entity_nbt.as_ref(),
-        );
-
-        self.broadcast_block_entity_update(chunk_pos, block_pos, block_entity.as_ref());
-
         let state = self.get_block_state(&block_pos);
-        if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
-            .or_else(|| block_entity.bedrock_block_actor_data(state.id))
-        {
-            self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
-        }
-
         // Track after the insert: the moving block tick drops tracked positions it can't find.
         let moving = MovingBlocks::is_moving_block(block_entity.as_ref());
         let mut live = self.block_entities.entry(chunk_pos).or_default();
@@ -7599,6 +7434,7 @@ impl World {
         if !heart {
             self.track_ticking_block_entity(chunk_pos, block_pos, &block_entity);
         }
+        let update = block_entity.clone();
         live.insert(block_pos, block_entity);
         if moving {
             self.moving_blocks.track(block_pos);
@@ -7610,39 +7446,26 @@ impl World {
             });
         }
 
-        if let Some(full_nbt) = pending_nbt {
-            self.add_block_entity_nbt(block_pos, &full_nbt);
-        } else {
-            self.level.read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.mark_dirty(true);
-            });
+        if !self.refresh_block_entity_nbt(&update) {
+            return;
+        }
+
+        self.broadcast_block_entity_update(chunk_pos, block_pos, update.as_ref());
+
+        if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
+            .or_else(|| update.bedrock_block_actor_data(state.id))
+        {
+            self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
         }
     }
 
     pub fn add_block_entity_nbt(&self, block_pos: BlockPos, nbt: &NbtCompound) {
-        self.store_block_entity_nbt(block_pos, nbt, None);
-    }
-
-    fn store_block_entity_nbt(
-        &self,
-        block_pos: BlockPos,
-        nbt: &NbtCompound,
-        expected: Option<&Arc<dyn BlockEntity>>,
-    ) {
         let chunk_pos = block_pos.chunk_position();
         self.level.read_chunk_sync(&chunk_pos, |chunk| {
             let mut pending = chunk
                 .pending_block_entities
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A listener or a concurrent removal can detach the entity during serialization.
-            if let Some(expected) = expected
-                && !self
-                    .get_live_block_entity(&block_pos)
-                    .is_some_and(|live| Arc::ptr_eq(&live, expected))
-            {
-                return;
-            }
             pending.insert(block_pos, nbt.clone());
             chunk
                 .block_entity_snapshot_revision
@@ -7682,6 +7505,9 @@ impl World {
                 let removed = remove_live();
                 let removed_pending = pending.remove(block_pos).is_some();
                 if removed.is_some() || removed_pending {
+                    chunk
+                        .block_entity_snapshot_revision
+                        .fetch_add(1, Ordering::Release);
                     self.custom_block_entity_data.remove(block_pos);
                     chunk.mark_dirty(true);
                 }
@@ -7777,21 +7603,70 @@ impl World {
         }
     }
 
+    /// Publishes the latest block entity data for chunk sends without clearing its tick flags.
+    pub(crate) fn publish_dirty_block_entity(&self, entity: &Arc<dyn BlockEntity>) -> bool {
+        !entity.is_dirty()
+            || self.publish_live_block_entity(entity, || {
+                Some(self.serialize_block_entity_nbt(entity.as_ref()))
+            })
+    }
+
     /// Refresh the chunk snapshot without sending a second packet for a queued block update.
-    pub(crate) fn refresh_block_entity_nbt(&self, block_entity: &Arc<dyn BlockEntity>) {
-        let block_pos = block_entity.get_position();
-        let chunk_pos = block_pos.chunk_position();
-        let block_entity_nbt = block_entity.chunk_data_nbt();
-        if let Some(full_nbt) = Self::pending_block_entity_nbt(
-            block_entity.as_ref(),
-            block_pos,
-            block_entity_nbt.as_ref(),
-        ) {
-            self.store_block_entity_nbt(block_pos, &full_nbt, Some(block_entity));
-        } else {
-            self.level.read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.mark_dirty(true);
-            });
+    pub(crate) fn refresh_block_entity_nbt(&self, entity: &Arc<dyn BlockEntity>) -> bool {
+        self.publish_live_block_entity(entity, || {
+            Self::pending_block_entity_nbt(
+                entity.as_ref(),
+                entity.get_position(),
+                entity.chunk_data_nbt().as_ref(),
+            )
+        })
+    }
+
+    fn publish_live_block_entity(
+        &self,
+        entity: &Arc<dyn BlockEntity>,
+        snapshot: impl Fn() -> Option<NbtCompound>,
+    ) -> bool {
+        let pos = entity.get_position();
+        let chunk_pos = pos.chunk_position();
+        let Some(chunk) = self.level.read_chunk_sync(&chunk_pos, Arc::clone) else {
+            return false;
+        };
+        loop {
+            // Serialization can call back into the world. Release the map locks and check the
+            // revision afterward to avoid overwriting a newer snapshot.
+            let revision = chunk.block_entity_snapshot_revision.load(Ordering::Acquire);
+            let nbt = snapshot();
+            let Some(loaded) = self.level.loaded_chunks.get(&chunk_pos) else {
+                return false;
+            };
+            if !Arc::ptr_eq(loaded.value(), &chunk) {
+                return false;
+            }
+            let mut pending = chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = self.block_entities.get(&chunk_pos) else {
+                return false;
+            };
+            if !live
+                .get(&pos)
+                .is_some_and(|current| Arc::ptr_eq(current, entity))
+            {
+                return false;
+            }
+            if chunk.block_entity_snapshot_revision.load(Ordering::Relaxed) != revision {
+                continue;
+            }
+            if let Some(nbt) = nbt {
+                pending.insert(pos, nbt);
+                chunk
+                    .block_entity_snapshot_revision
+                    .fetch_add(1, Ordering::Release);
+            }
+            chunk.mark_dirty(true);
+            return true;
         }
     }
 
@@ -7825,9 +7700,10 @@ impl World {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
 
+        if !self.refresh_block_entity_nbt(block_entity) {
+            return;
+        }
         self.broadcast_block_entity_update(chunk_pos, block_pos, block_entity.as_ref());
-
-        self.refresh_block_entity_nbt(block_entity);
         let state = self.get_block_state(&block_pos);
         if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
             .or_else(|| block_entity.bedrock_block_actor_data(state.id))

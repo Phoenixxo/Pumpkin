@@ -2261,6 +2261,7 @@ impl Server {
             }
             let result: Result<(), crate::world::region::RegionAccessError> = async {
                 world.finish_regional_ticks().await?;
+                world.encoded_chunk_cache.clear();
                 world.maintain_regions().await?;
                 world.flush_tick_blocks().await?;
                 world.process_player_packets(self).await?;

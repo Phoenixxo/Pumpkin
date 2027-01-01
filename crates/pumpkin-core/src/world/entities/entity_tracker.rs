@@ -2895,7 +2895,6 @@ impl EntityTracker {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::world) fn has_tracked_in_chunk(&self, position: Vector2<i32>) -> bool {
         self.members()
             .iter()
