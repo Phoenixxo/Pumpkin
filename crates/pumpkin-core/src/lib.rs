@@ -591,8 +591,13 @@ impl PumpkinServer {
 
     /// Saves every player, kicks them, waits for their connection `tasks` to end, then unloads
     /// plugins and saves the worlds.
+    /// Calls from a tick or server task only request shutdown to avoid waiting on themselves.
     pub async fn shutdown(&self, tasks: &TaskTracker) {
+        if self.server.request_stop_if_worker() {
+            return;
+        }
         self.server.close_admission();
+        self.server.stop_ticking().await;
 
         if let Err(e) = self
             .server

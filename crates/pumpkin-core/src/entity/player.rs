@@ -6944,7 +6944,10 @@ impl Player {
                 message.clone().to_pretty_console(),
             );
             event = server.plugin_manager.fire_blocking(&server, event);
-            if event.cancelled {
+            // Vetoing a shutdown kick would leave the server waiting for this connection.
+            let stopping =
+                matches!(reason, DisconnectReason::Shutdown) && server.stop_token.is_cancelled();
+            if event.cancelled && !stopping {
                 return;
             }
             if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {

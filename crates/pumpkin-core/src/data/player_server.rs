@@ -387,8 +387,7 @@ mod test {
         player.set_experience_level(42, false);
         assert!(data.needs_snapshot(&server));
         data.tick(&server);
-        server.tick_tasks.close();
-        server.tick_tasks.wait().await;
+        server.stop_ticking().await;
         assert_eq!(player.save_order.next.load(Relaxed), before + 2);
         let saved = data
             .load_data(&player.gameprofile.id)?
@@ -417,10 +416,9 @@ mod test {
         player.set_experience_level(7, false);
         let writing = player.save_order.written.lock().unwrap();
         data.tick(&server);
-        server.tick_tasks.close();
-        assert!(server.tick_tasks.wait().now_or_never().is_none());
+        assert!(server.stop_ticking().now_or_never().is_none());
         drop(writing);
-        server.tick_tasks.wait().await;
+        server.stop_ticking().await;
         player.set_experience_level(8, false);
         player.remove().await;
         player.save_on_disconnect(&server).await;

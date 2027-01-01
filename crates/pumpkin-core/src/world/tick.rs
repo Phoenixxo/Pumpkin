@@ -34,6 +34,7 @@
 
 mod entity;
 mod regional;
+mod scheduled;
 pub(super) use entity::EntityRegions;
 pub(super) use regional::RegionalTicks;
 
@@ -44,7 +45,7 @@ use super::{
 use crate::{
     block::{OnScheduledTickArgs, RandomTickArgs, entities::BlockEntity},
     entity::EntityBase,
-    server::Server,
+    server::{Server, tick_task::TickOrigin},
 };
 use pumpkin_data::{Block, entity::EntityType};
 use pumpkin_util::{
@@ -516,7 +517,28 @@ impl World {
     pub(crate) async fn finish_regional_ticks(
         &self,
     ) -> Result<(), super::region::RegionAccessError> {
-        self.regional_ticks.lock().await.reap(true).await
+        // A plugin callback that waits for its own tick would deadlock.
+        if self
+            .server
+            .upgrade()
+            .is_some_and(|server| server.plugin_manager.dispatching_callback())
+        {
+            if self.turn.try_lock().is_ok_and(|turn| {
+                !turn.pending()
+                    && self
+                        .regional_ticks
+                        .try_lock()
+                        .is_ok_and(|ticks| ticks.is_idle())
+            }) {
+                return Ok(());
+            }
+            return Err(pumpkin_scheduler::SchedulerError::Backend(
+                "A plugin callback cannot wait for a world tick to finish".into(),
+            )
+            .into());
+        }
+        pumpkin_world::region::RegionDirectory::check_can_drain()?;
+        self.turn.lock().await.drain(self).await
     }
 
     /// Runs one world tick to completion.
@@ -534,7 +556,46 @@ impl World {
         self: &Arc<Self>,
         server: &Arc<Server>,
     ) -> Result<(), super::region::RegionAccessError> {
-        self.tick_at(server, None).await
+        self.tick_in_order(server, TickOrigin::Manual, Self::terrain_budget(None))
+            .await
+    }
+
+    pub(crate) async fn tick_in_order(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        origin: TickOrigin,
+        terrain_budget: std::time::Duration,
+    ) -> Result<(), super::region::RegionAccessError> {
+        let world = self.clone();
+        let ticking = server.clone();
+        self.ordered_tick(server, origin, async move {
+            world.tick_with_budget(&ticking, None, terrain_budget).await
+        })
+        .await
+    }
+
+    pub(crate) async fn ordered_tick(
+        &self,
+        server: &Server,
+        origin: TickOrigin,
+        tick: impl Future<Output = Result<(), super::region::RegionAccessError>> + Send + 'static,
+    ) -> Result<(), super::region::RegionAccessError> {
+        server.check_tick_context()?;
+        let mut turn = self.turn.lock().await;
+        // During shutdown, an active server tick must still finish its remaining worlds.
+        if matches!(origin, TickOrigin::Manual) && server.tick_tasks.is_closed() {
+            return Err(pumpkin_scheduler::SchedulerError::Stopped.into());
+        }
+        turn.finish().await?;
+        if self.regions().is_closed() {
+            return Ok(());
+        }
+        turn.start(server, std::time::Instant::now(), tick);
+        turn.finish().await
+    }
+
+    pub(crate) fn terrain_budget(time: Option<RegionTickTime>) -> std::time::Duration {
+        time.map_or(std::time::Duration::from_millis(12), |t| t.interval / 4)
     }
 
     // ASYNC: Wait for eligible regions to finish or reach the server tick deadline.
@@ -542,6 +603,16 @@ impl World {
         self: &Arc<Self>,
         server: &Arc<Server>,
         time: Option<RegionTickTime>,
+    ) -> Result<(), super::region::RegionAccessError> {
+        self.tick_with_budget(server, time, Self::terrain_budget(time))
+            .await
+    }
+
+    async fn tick_with_budget(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        time: Option<RegionTickTime>,
+        encode_budget: std::time::Duration,
     ) -> Result<(), super::region::RegionAccessError> {
         if self.regions().is_closed() {
             return Ok(());
@@ -611,9 +682,13 @@ impl World {
         let player_count = players.len();
 
         let t_players = std::time::Instant::now();
-        let encode_budget = time.map_or(std::time::Duration::from_millis(12), |t| t.interval / 4);
-        self.tick_players(server, &players, Some(t_players + encode_budget))
-            .await?;
+        self.tick_players(
+            server,
+            &players,
+            time.is_some() || server.tick_rate_manager.runs_normally(),
+            Some(t_players + encode_budget),
+        )
+        .await?;
         self.encoded_chunk_cache.clear();
         let player_elapsed = t_players.elapsed();
 
@@ -1165,10 +1240,10 @@ impl World {
         self: &Arc<Self>,
         server: &Arc<Server>,
         players: &[Arc<crate::entity::player::Player>],
+        push_entities: bool,
         terrain_deadline: Option<std::time::Instant>,
     ) -> Result<(), super::region::RegionAccessError> {
         let ticking_server = server.clone();
-        let push_entities = server.tick_rate_manager.runs_normally();
         if server.advanced_config.world.region_tick_scheduler {
             self.run_player_batches(players.to_vec(), move |_, player| {
                 player.tick_with_chunk_deadline(&ticking_server, terrain_deadline);

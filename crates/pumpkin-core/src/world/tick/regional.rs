@@ -69,6 +69,14 @@ use crate::{
 };
 
 type TickResult = Result<(), RegionAccessError>;
+
+pub(super) fn turn_result(results: impl IntoIterator<Item = TickResult>) -> TickResult {
+    results
+        .into_iter()
+        .filter_map(Result::err)
+        .min_by_key(|error| (error.can_skip_turn(), error.is_owner_unavailable()))
+        .map_or(Ok(()), Err)
+}
 type PendingLightning = crossbeam::queue::SegQueue<ChunkPos>;
 
 /// A worker can start the callbacks as soon as it has the region. Otherwise
@@ -560,11 +568,6 @@ impl RegionalTicks {
         self.replay(world, false).await
     }
 
-    pub(in crate::world) async fn close(&mut self) -> TickResult {
-        self.closed = true;
-        self.reap(true).await
-    }
-
     // ASYNC: Let each player group release its regions as soon as it finishes.
     async fn player_phase(
         &mut self,
@@ -634,7 +637,7 @@ impl RegionalTicks {
                                 world.process_packet_batch(server, players).await?;
                             } else {
                                 world
-                                    .tick_players(server, &players, terrain_deadline)
+                                    .tick_players(server, &players, true, terrain_deadline)
                                     .await?;
                             }
                             turn.complete();
@@ -836,7 +839,7 @@ impl LocalPlayerTick {
                 if !self.ticked {
                     return Ok(false);
                 }
-                self.push = server.tick_rate_manager.runs_normally();
+                self.push = true;
                 // A move may need a merge. Release this region before waiting
                 // for the map to include the player's new position.
                 if directory.needs_maintenance() {
@@ -856,7 +859,7 @@ impl LocalPlayerTick {
     async fn finish(self, world: &Arc<World>, server: &Arc<Server>) -> TickResult {
         if !self.ticked {
             return world
-                .tick_players(server, &self.players, self.terrain_deadline)
+                .tick_players(server, &self.players, true, self.terrain_deadline)
                 .await;
         }
         world.maintain_regions().await?;
@@ -1818,7 +1821,7 @@ impl World {
                 .await?;
             self.tick_block_events(&deferred).await?;
             let players = self.ticking_players(&deferred);
-            self.tick_players(server, &players, None).await?;
+            self.tick_players(server, &players, true, None).await?;
         }
         self.drain_pending_portal_teleports().await?;
         let players = self.ticking_players(&deferred);
@@ -2760,7 +2763,7 @@ mod tests {
         let send = hold_chunk_batch(&world, slow, fast).await?;
         let before = spectator.tick_counter.load(Ordering::Relaxed);
         world
-            .tick_players(&server, std::slice::from_ref(&spectator), None)
+            .tick_players(&server, std::slice::from_ref(&spectator), true, None)
             .await?;
         assert_eq!(spectator.get_entity().chunk_pos.load(), chunks[1]);
         send.send(()).unwrap();

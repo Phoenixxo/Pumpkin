@@ -1288,7 +1288,7 @@ impl World {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum RegionAccessError {
     #[error("Chunk {x}, {z} has no published region")]
     Unavailable { x: i32, z: i32 },
@@ -1299,6 +1299,19 @@ pub enum RegionAccessError {
 }
 
 impl RegionAccessError {
+    pub(crate) const fn can_skip_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable { .. }
+                | Self::Scheduler(
+                    SchedulerError::StaleRegion { .. }
+                        | SchedulerError::RegionBusy { .. }
+                        | SchedulerError::QueueFull { .. }
+                        | SchedulerError::QueueBytesFull { .. }
+                )
+        )
+    }
+
     pub(crate) const fn is_owner_unavailable(&self) -> bool {
         matches!(
             self,

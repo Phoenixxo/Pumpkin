@@ -195,7 +195,7 @@ async fn dimension_transfer_removes_the_source_region_member()
     let member = cow.get_entity().region_member();
     assert!(source.add_entity_silent(cow.clone()));
     source.level.maintain_regions().await?;
-    let Some(crate::entity::Teleported::ToWorld(transferred)) =
+    let cross = || {
         cow.get_entity().teleport_and_return(
             Vector3::new(4096.0, 64.0, 0.0),
             None,
@@ -203,7 +203,20 @@ async fn dimension_transfer_removes_the_source_region_member()
             &destination,
             super::TeleportCause::Unknown,
         )
-    else {
+    };
+    let saving = destination.dimension_data_save_lock.lock().await;
+    let mut unload = Box::pin(destination.save_for_unload());
+    assert!(futures::poll!(&mut unload).is_pending());
+    assert!(cross().is_none());
+    assert!(!cow.get_entity().is_removed());
+    assert!(
+        source
+            .get_entity_by_id(cow.get_entity().entity_id)
+            .is_some()
+    );
+    drop(unload);
+    drop(saving);
+    let Some(crate::entity::Teleported::ToWorld(transferred)) = cross() else {
         return Err("Entity was not transferred".into());
     };
     source.level.maintain_regions().await?;
@@ -360,6 +373,30 @@ async fn plugin_teleport_prepares_an_unpublished_destination()
     use pumpkin_util::math::vector2::Vector2;
     use pumpkin_world::chunk::ChunkData;
 
+    use crate::{
+        plugin::{
+            BoxFuture, EventRwHandler,
+            api::events::{EventPriority, entity::entity_teleport::EntityTeleportEvent},
+        },
+        server::Server,
+    };
+    #[derive(Default)]
+    struct Pause {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl EventRwHandler<EntityTeleportEvent> for Pause {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            _: &'a mut EntityTeleportEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            })
+        }
+    }
     let folder = tempfile::tempdir()?;
     let server = crate::entity::ai::test_support::regional_server(&folder).await?;
     let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
@@ -376,6 +413,11 @@ async fn plugin_teleport_prepares_an_unpublished_destination()
         .loaded_chunks
         .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
     assert!(world.regions().region_at(pos).is_none());
+
+    let pause = Arc::new(Pause::default());
+    server
+        .plugin_manager
+        .register_blocking(pause.clone(), EventPriority::Normal, None);
     let target = Vector3::new(4104., 64., 8.);
     let route = world
         .regions()
@@ -392,6 +434,11 @@ async fn plugin_teleport_prepares_an_unpublished_destination()
             Ok(())
         })
         .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), pause.entered.notified()).await?;
+    let shutting_down =
+        tokio::time::timeout(std::time::Duration::from_secs(1), world.shutdown()).await;
+    pause.resume.notify_one();
+    assert!(matches!(shutting_down,Ok(Err(error)) if error.contains("transfer")));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while cow.get_entity().pos.load() != target {
             tokio::task::yield_now().await;
@@ -476,6 +523,53 @@ async fn redirected_plugin_teleport_checks_the_region_before_waking_a_player()
 }
 
 #[tokio::test]
+async fn a_queued_rider_keeps_the_destination_until_its_task_starts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::ai::test_support;
+    use pumpkin_data::dimension::Dimension;
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::regional_server(&folder).await?;
+    let source = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let destination = server.create_world("arrival".into(), Dimension::OVERWORLD);
+    let (player, _peer) = test_support::java_sound_recipient(&server, &source, "Rider")?;
+    let position = Vector3::new(8.0, 64.0, 8.0);
+    let revision = player.get_entity().teleport_revision();
+    let mut unload = Box::pin(destination.save_for_unload());
+    assert!(futures::poll!(&mut unload).is_pending());
+    assert!(
+        player
+            .teleport_with_cause(
+                position,
+                None,
+                None,
+                destination.clone(),
+                super::TeleportCause::Unknown
+            )
+            .is_none()
+    );
+    assert_eq!(player.get_entity().teleport_revision(), revision);
+    drop(unload);
+
+    player.schedule_world_teleport(
+        super::portal::TeleportTransition::absolute(destination, position, None, None),
+        super::TeleportCause::Unknown,
+        Some(42),
+        None,
+        revision,
+    );
+    // The current-thread executor has not polled the rider's task yet.
+    let mut unload = std::pin::pin!(server.unload_world("arrival"));
+    assert!(matches!(
+        futures::poll!(&mut unload),
+        std::task::Poll::Ready(Err(message)) if message.contains("during a transfer")
+    ));
+    player.get_entity().invalidate_pending_teleports();
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn player_world_change_waits_for_destination_ownership()
 -> Result<(), Box<dyn std::error::Error>> {
     use pumpkin_data::dimension::Dimension;
@@ -536,6 +630,11 @@ async fn player_world_change_waits_for_destination_ownership()
             .get_player_by_uuid(player.gameprofile.id)
             .is_none()
     );
+    let mut unload = std::pin::pin!(server.unload_world("target"));
+    assert!(matches!(
+        futures::poll!(&mut unload),
+        std::task::Poll::Ready(Err(message)) if message.contains("during a transfer")
+    ));
     drop(held);
     tokio::time::timeout(std::time::Duration::from_secs(10), transfer).await?;
     assert!(Arc::ptr_eq(&player.world(), &destination));
@@ -1695,6 +1794,36 @@ async fn unloading_an_entity_releases_its_last_region_member()
     assert!(world.regions().region_for_member(member).is_none());
     assert!(world.regions().region_at(pos).is_none());
     world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_level_task_can_request_a_stop_but_cannot_join_its_own_shutdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let folder = tempfile::tempdir()?;
+    let server = crate::entity::ai::test_support::regional_server(&folder).await?;
+    let world = server.create_world(
+        "secondary".into(),
+        pumpkin_data::dimension::Dimension::OVERWORLD,
+    );
+    let task_server = server.clone();
+    let target = world.clone();
+    let attempt = world
+        .level
+        .spawn_task(async move {
+            assert!(target.level.try_shutdown().await.is_err());
+            assert!(target.shutdown().await.is_err());
+            assert!(task_server.unload_world("secondary").await.is_err());
+            task_server.shutdown().await;
+        })
+        .ok_or("level has no runtime")?;
+    timeout(Duration::from_secs(2), attempt).await??;
+    assert!(server.stop_token.is_cancelled());
+    assert!(!world.level.cancel_token.is_cancelled());
+    server.shutdown().await;
+    assert!(world.level.cancel_token.is_cancelled());
     Ok(())
 }
 
