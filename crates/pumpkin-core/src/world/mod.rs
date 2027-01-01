@@ -2711,7 +2711,6 @@ impl World {
         routes: &[pumpkin_scheduler::RegionRoute],
         pending: &mut Option<WeatherAndSpawning>,
     ) -> Result<(), pumpkin_scheduler::SchedulerError> {
-        use futures::FutureExt;
         use pumpkin_scheduler::{RegionOwner, SchedulerError};
 
         let mut apply = || {
@@ -2735,11 +2734,7 @@ impl World {
                 .iter()
                 .map(|&route| self.regions().owner(route))
                 .collect::<Result<Vec<_>, _>>()?;
-            RegionOwner::run_group(owners, |context| async move {
-                let _retained = context.retain()?;
-                context.execute(apply)
-            })
-            .now_or_never()
+            RegionOwner::try_run_group(owners, |_| apply())?
         };
         attempt.unwrap_or(Ok(()))
     }

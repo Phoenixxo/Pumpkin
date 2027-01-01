@@ -793,17 +793,11 @@ impl World {
             return Ok(None);
         }
         let mut pending = Some(input);
-        let batch = &mut pending;
-        // The callback never suspends. A pending poll means we're still
-        // acquiring regions and no part of the batch has run.
-        RegionOwner::run_group(owners, |context| async move {
-            let _invocation = context.retain()?;
-            let input = batch.take().ok_or(SchedulerError::InactiveRegionContext)?;
-            context.execute(|| work(self, input));
-            Ok(())
-        })
-        .now_or_never()
-        .transpose()?;
+        RegionOwner::try_run_group(owners, |_| {
+            if let Some(input) = pending.take() {
+                work(self, input);
+            }
+        })?;
         Ok(pending)
     }
 
