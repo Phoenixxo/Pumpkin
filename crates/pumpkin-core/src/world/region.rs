@@ -777,14 +777,7 @@ impl World {
         input: T,
         work: impl FnOnce(&Arc<Self>, T),
     ) -> Result<Option<T>, SchedulerError> {
-        use futures::FutureExt;
-
-        let Some(_map) = self
-            .regions()
-            .lock_region_map()
-            .now_or_never()
-            .transpose()?
-        else {
+        let Some(_map) = self.regions().try_lock_region_map() else {
             return Ok(Some(input));
         };
         let owners = self.regions().owners();

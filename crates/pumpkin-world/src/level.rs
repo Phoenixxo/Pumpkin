@@ -21,6 +21,7 @@ use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, Level
 use crate::coordination::{GeneratorSnapshot, WorldCoordinator};
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
+use crate::region::cell_at;
 use crate::tick::region::{RegionTickScheduler, sample_sections};
 use crate::world_info::{Generator, data_files::read_world_gen_settings};
 use crate::{
@@ -48,7 +49,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
@@ -74,8 +75,36 @@ use tokio_util::task::TaskTracker;
 const ENTITY_CHUNK_CHANNEL_CAPACITY: usize = 64;
 
 pub type SyncChunk = Arc<ChunkData>;
-pub(crate) type ScheduledChunks = Arc<Mutex<FxHashSet<Vector2<i32>>>>;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
+pub(crate) type ScheduledChunks = Arc<Mutex<ScheduledChunkIndex>>;
+
+struct ChunkWatchers {
+    count: usize,
+    generation: u64,
+}
+
+/// Indexes scheduled chunks by cell. Cell boundaries stay fixed across region
+/// merges and splits, so scheduling and cancellation need no region lookup.
+#[derive(Default)]
+pub(crate) struct ScheduledChunkIndex {
+    by_cell: FxHashMap<Vector2<i32>, FxHashSet<Vector2<i32>>>,
+}
+
+impl ScheduledChunkIndex {
+    pub(crate) fn insert(&mut self, pos: Vector2<i32>) {
+        self.by_cell.entry(cell_at(pos)).or_default().insert(pos);
+    }
+
+    fn remove(&mut self, pos: Vector2<i32>) {
+        let cell = cell_at(pos);
+        if let Some(chunks) = self.by_cell.get_mut(&cell)
+            && chunks.remove(&pos)
+            && chunks.is_empty()
+        {
+            self.by_cell.remove(&cell);
+        }
+    }
+}
 
 /// Flushes world-owned chunk state (such as live block entities) into `chunk`
 /// immediately before it is persisted or unloaded.
@@ -104,9 +133,14 @@ pub enum LoadedChunkChange {
 pub(crate) struct LoadedChunkChanges {
     pending: SegQueue<LoadedChunkChange>,
     revision: AtomicU64,
+    invalidations: AtomicU64,
 }
 
 impl LoadedChunkChanges {
+    pub(crate) fn invalidate_source(&self) {
+        self.invalidations.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn push(&self, change: LoadedChunkChange) {
         self.revision.fetch_add(1, Ordering::Release);
         self.pending.push(change);
@@ -158,8 +192,8 @@ pub struct Level {
     /// chunk, so no chunk may unload until the tick ran. Vanilla unloads only between ticks.
     tick_dispatches: Mutex<usize>,
     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk, FxBuildHasher>>,
-    /// Chunks that may hold scheduled ticks. A plain set: iterating a `DashSet` allocates
-    /// per shard, every tick. Lock order: `loaded_chunks` shard, this set, then a scheduler.
+    /// Chunks that may hold scheduled ticks. Lock the `loaded_chunks` shard
+    /// first, then this index, then the scheduler.
     pub(crate) scheduled_chunks: ScheduledChunks,
     pub(crate) tick_reservations: crate::tick::delivery::TickReservations,
     /// Entity chunks loaded or unloaded since the last level tick started.
@@ -169,7 +203,8 @@ pub struct Level {
     entity_ready_chunks: Mutex<Arc<FxHashSet<Vector2<i32>>>>,
     pub chunk_loading: Mutex<ChunkLoading>,
 
-    chunk_watchers: Arc<DashMap<Vector2<i32>, usize, FxBuildHasher>>,
+    chunk_watchers: Arc<DashMap<Vector2<i32>, ChunkWatchers, FxBuildHasher>>,
+    next_watch_generation: AtomicU64,
 
     pub chunk_saver: Arc<ChunkSaver>,
     entity_saver: Arc<EntitySaver>,
@@ -183,6 +218,7 @@ pub struct Level {
 
     /// Tracks tasks associated with this world instance
     tasks: TaskTracker,
+    task_scope: pumpkin_scheduler::WaitScope,
     pub rt_handle: OnceLock<tokio::runtime::Handle>,
     pub chunk_system_tasks: TaskTracker,
     pub(crate) generation_stopped: CancellationToken,
@@ -732,7 +768,9 @@ impl Level {
             entity_ready_chunks: Mutex::default(),
             chunk_loading: Mutex::new(ChunkLoading::new(level_channel.clone())),
             chunk_watchers: Arc::default(),
+            next_watch_generation: AtomicU64::new(0),
             tasks: TaskTracker::new(),
+            task_scope: pumpkin_scheduler::WaitScope::default(),
             rt_handle,
             chunk_system_tasks: TaskTracker::new(),
             generation_stopped: CancellationToken::new(),
@@ -887,6 +925,21 @@ impl Level {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.start_task(self.task_scope.track(task))
+    }
+
+    /// Starts work that can wait for the caller's region. Shutdown waits for
+    /// the task even though the caller gets no handle. Returns `false` if no
+    /// runtime is available.
+    pub fn spawn_detached(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        self.start_task(self.task_scope.detached(task)).is_some()
+    }
+
+    fn start_task<F>(&self, task: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         if let Some(handle) = self.rt_handle.get() {
             Some(self.tasks.spawn_on(task, handle))
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -895,6 +948,12 @@ impl Level {
         } else {
             None
         }
+    }
+
+    /// Returns whether shutdown would wait for this task or one of its callers.
+    #[must_use]
+    pub fn is_current_task(&self) -> bool {
+        self.task_scope.is_current()
     }
 
     /// Waits for this level's generation jobs to finish, including callbacks
@@ -919,6 +978,11 @@ impl Level {
     /// Stops the level only after its regions have drained. A failed drain
     /// must prevent a live world unload from releasing the level's storage.
     pub async fn try_shutdown(&self) -> Result<(), pumpkin_scheduler::SchedulerError> {
+        if self.is_current_task() {
+            return Err(pumpkin_scheduler::SchedulerError::Backend(
+                "A level task cannot wait for its own shutdown".into(),
+            ));
+        }
         crate::region::RegionDirectory::check_can_drain()?;
         // A region callback may itself be waiting for a chunk.
         self.chunk_listener.close();
@@ -1018,20 +1082,28 @@ impl Level {
         }
     }
 
-    /// Marks chunks as "watched" by a unique player. When no players are watching a chunk,
-    /// it is removed from memory. Should only be called on chunks the player was not watching
-    /// before
+    /// Increments the viewer count once per entry. Pass only chunks newly in view.
     pub fn mark_chunks_as_newly_watched(&self, chunks: &[Vector2<i32>]) {
+        let generation = self.next_watch_generation.fetch_add(1, Ordering::Relaxed);
         for chunk in chunks {
             self.chunk_watchers
                 .entry(*chunk)
-                .and_modify(|count| *count = count.saturating_add(1))
-                .or_insert(1);
+                .and_modify(|watch| watch.count = watch.count.saturating_add(1))
+                .or_insert(ChunkWatchers {
+                    count: 1,
+                    generation,
+                });
         }
     }
 
-    /// Marks chunks no longer "watched" by a unique player. When no players are watching a chunk,
-    /// it is removed from memory. Should only be called on chunks the player was watching before
+    /// Returns the current watch generation, or `None` if unwatched.
+    /// A gap between viewers starts a new generation because the level may
+    /// have evicted the entity chunk in the meantime.
+    pub fn chunk_watch_generation(&self, pos: &Vector2<i32>) -> Option<u64> {
+        self.chunk_watchers.get(pos).map(|watch| watch.generation)
+    }
+
+    /// Returns the chunks that lost their last viewer.
     pub fn mark_chunks_as_not_watched(
         &self,
         chunks: impl IntoIterator<Item = impl std::borrow::Borrow<Vector2<i32>>>,
@@ -1041,10 +1113,11 @@ impl Level {
         for chunk in chunks {
             let chunk = chunk.borrow();
             if let Entry::Occupied(mut entry) = self.chunk_watchers.entry(*chunk) {
-                *entry.get_mut() = entry.get().saturating_sub(1);
-                if *entry.get() == 0 {
+                if entry.get().count == 1 {
                     entry.remove();
                     chunks_to_clean.push(*chunk);
+                } else {
+                    entry.get_mut().count -= 1;
                 }
             }
         }
@@ -1060,10 +1133,7 @@ impl Level {
 
     /// A player watcher or direct loading ticket keeps this chunk's entities in memory.
     pub fn is_chunk_retained(&self, chunk: &Vector2<i32>) -> bool {
-        self.chunk_watchers
-            .get(chunk)
-            .is_some_and(|count| *count != 0)
-            || self.has_loading_ticket(*chunk)
+        self.is_chunk_watched(chunk) || self.has_loading_ticket(*chunk)
     }
 
     fn has_loading_ticket(&self, chunk: Vector2<i32>) -> bool {
@@ -1082,10 +1152,9 @@ impl Level {
             .into_iter()
             .filter_map(|pos_borrow| {
                 let pos = pos_borrow.borrow();
-                let watchers = self.chunk_watchers.entry(*pos);
-                if matches!(&watchers, Entry::Occupied(entry) if *entry.get() != 0) {
+                let Entry::Vacant(_unwatched) = self.chunk_watchers.entry(*pos) else {
                     return None;
-                }
+                };
 
                 let loading = self
                     .chunk_loading
@@ -1106,15 +1175,14 @@ impl Level {
         }
 
         let level = self.clone();
-        self.spawn_task(async move {
+        self.spawn_detached(async move {
             debug!("Writing {} entity chunks to disk", chunks_to_process.len());
             level.write_entity_chunks(chunks_to_process.clone()).await;
 
             for (pos, saved_chunk) in chunks_to_process {
-                let watchers = level.chunk_watchers.entry(pos);
-                if matches!(&watchers, Entry::Occupied(entry) if *entry.get() != 0) {
+                let Entry::Vacant(_unwatched) = level.chunk_watchers.entry(pos) else {
                     continue;
-                }
+                };
 
                 let loading = level
                     .chunk_loading
@@ -1253,15 +1321,25 @@ impl Level {
     /// Collects only the fluid ticks covered by the current region's reservation.
     pub fn collect_region_fluids(&self, phase: &FluidPhase, position: Vector2<i32>) -> TickData {
         let routes = self.regions.tick_route_snapshot();
-        let original = phase.original_region(position);
-        let Some(route) = routes.region_at(position) else {
+        let Some(owner) = routes.region_at(position) else {
             return TickData::default();
         };
+        let original = phase.original_region(position);
+        let changed = !Arc::ptr_eq(&routes, &phase.routes);
+        // A split or merge can change which cells belong to this turn.
+        // Scan the smaller set and keep cells common to both.
+        let current = routes.cells_for(owner);
+        let cells = original
+            .filter(|_| changed)
+            .map(|route| phase.routes.cells_for(route))
+            .filter(|old| old.len() < current.len())
+            .unwrap_or(current);
         TickData::collect(self, |ticks| {
-            self.snapshot_scheduled_chunks(ticks, |pos| {
-                !phase.deferred.contains_chunk(pos)
-                    && routes.region_at(pos) == Some(route)
-                    && phase.original_region(pos) == original
+            // A block callback can schedule a fluid in a previously idle chunk.
+            self.snapshot_scheduled_chunks(ticks, Some(cells.iter().copied()), |cell| {
+                !phase.deferred.contains_cell(cell)
+                    && routes.owner_of_cell(cell) == Some(owner)
+                    && (!changed || phase.routes.owner_of_cell(cell) == original)
             });
             self.drain_chunk_fluids(ticks, &phase.snapshot, |pos| {
                 phase.active.in_block_ticking_range(pos)
@@ -1395,7 +1473,9 @@ impl Level {
         in_range: impl Fn(Vector2<i32>) -> bool,
         deferred: &crate::region::DeferredRegions,
     ) {
-        self.snapshot_scheduled_chunks(ticks, |pos| !deferred.contains_chunk(pos));
+        self.snapshot_scheduled_chunks(ticks, deferred.only_cells(), |cell| {
+            !deferred.contains_cell(cell)
+        });
         self.collect_due(
             snapshot,
             &snapshot.remaining_blocks,
@@ -1439,7 +1519,9 @@ impl Level {
     ) {
         ticks.fluid_ticks.clear();
         // Block ticks may have scheduled ticks in new chunks.
-        self.snapshot_scheduled_chunks(ticks, |pos| !deferred.contains_chunk(pos));
+        self.snapshot_scheduled_chunks(ticks, deferred.only_cells(), |cell| {
+            !deferred.contains_cell(cell)
+        });
         self.drain_chunk_fluids(ticks, &self.tick_snapshot(), in_range);
     }
 
@@ -1471,32 +1553,43 @@ impl Level {
                 if idle(chunk.value()) {
                     let mut scheduled = self.lock_scheduled_chunks();
                     if idle(chunk.value()) {
-                        scheduled.remove(&pos);
+                        scheduled.remove(pos);
                     }
                 }
-            } else if let dashmap::mapref::entry::Entry::Vacant(_entry) =
-                self.loaded_chunks.entry(pos)
-            {
-                self.lock_scheduled_chunks().remove(&pos);
             }
         }
     }
 
-    /// Copies `scheduled_chunks`, sorted so ties between chunks are reproducible. The set lock
-    /// must not be held while locking `loaded_chunks`.
+    /// Scans the smaller set of cells so a few scheduled ticks don't require
+    /// a full region scan.
     fn snapshot_scheduled_chunks(
         &self,
         ticks: &mut TickData,
+        cells: Option<impl ExactSizeIterator<Item = Vector2<i32>>>,
         includes: impl Fn(Vector2<i32>) -> bool,
     ) {
-        ticks.scheduled_chunks.clear();
-        ticks
-            .scheduled_chunks
-            .extend(self.lock_scheduled_chunks().iter());
-        ticks.scheduled_chunks.retain(|pos| includes(*pos));
-        ticks
-            .scheduled_chunks
-            .sort_unstable_by_key(|pos| (pos.x, pos.y));
+        let chunks = &mut ticks.scheduled_chunks;
+        chunks.clear();
+        let scheduled = self.lock_scheduled_chunks();
+        if let Some(cells) = cells.filter(|cells| cells.len() <= scheduled.by_cell.len()) {
+            chunks.extend(
+                cells
+                    .filter(|&cell| includes(cell))
+                    .filter_map(|cell| scheduled.by_cell.get(&cell))
+                    .flatten()
+                    .copied(),
+            );
+        } else {
+            chunks.extend(
+                scheduled
+                    .by_cell
+                    .iter()
+                    .filter(|(cell, _)| includes(**cell))
+                    .flat_map(|(_, positions)| positions.iter().copied()),
+            );
+        }
+        drop(scheduled);
+        chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
     }
 
     /// Vanilla `LevelTicks.tick` for one queue type. A chunk starts counting down its saved
@@ -1520,6 +1613,10 @@ impl Level {
         let now = snapshot.now;
         for (index, &pos) in chunks.iter().enumerate() {
             let Some(chunk) = self.loaded_chunks.get(&pos) else {
+                // Recheck under the shard lock so a replacement keeps its scheduled ticks.
+                if let Entry::Vacant(_entry) = self.loaded_chunks.entry(pos) {
+                    self.lock_scheduled_chunks().remove(pos);
+                }
                 continue;
             };
             let ticking = in_range(pos);
@@ -1616,7 +1713,7 @@ impl Level {
         }
     }
 
-    fn lock_scheduled_chunks(&self) -> MutexGuard<'_, FxHashSet<Vector2<i32>>> {
+    fn lock_scheduled_chunks(&self) -> MutexGuard<'_, ScheduledChunkIndex> {
         self.scheduled_chunks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1634,7 +1731,7 @@ impl Level {
         if chunk
             .is_none_or(|chunk| !chunk.block_ticks.has_ticks() && !chunk.fluid_ticks.has_ticks())
         {
-            scheduled.remove(&pos);
+            scheduled.remove(pos);
         }
     }
 
@@ -1647,7 +1744,6 @@ impl Level {
     }
 
     pub fn clean_memory(self: &Arc<Self>) -> Vec<Vector2<i32>> {
-        self.chunk_watchers.retain(|_, watcher| *watcher != 0);
         let ticketed: FxHashSet<_> = self
             .chunk_loading
             .lock()
@@ -1718,14 +1814,25 @@ impl Level {
         Some(f(&chunk))
     }
 
-    /// Adds a loaded chunk and, if it wasn't loaded yet, announces it through
-    /// `loaded_chunk_changes`, which also registers its saved ticks.
+    /// Changes when clients may need to reload visible terrain.
+    /// Initial loads are already pending in each player's view.
+    #[must_use]
+    pub fn chunk_source_revision(&self) -> u64 {
+        self.loaded_chunk_changes
+            .invalidations
+            .load(Ordering::Acquire)
+    }
+
+    /// Publishes a chunk and registers its saved ticks on the next activation pass.
     pub fn insert_loaded_chunk(&self, pos: Vector2<i32>, chunk: SyncChunk) {
-        if self.loaded_chunks.insert(pos, chunk).is_none() {
-            self.regions.chunk_changed(pos);
-            self.loaded_chunk_changes
-                .push(LoadedChunkChange::Loaded(pos));
+        let source = Arc::as_ptr(&chunk);
+        match self.loaded_chunks.insert(pos, chunk) {
+            Some(previous) if std::ptr::eq(Arc::as_ptr(&previous), source) => return,
+            Some(_) => self.loaded_chunk_changes.invalidate_source(),
+            None => self.regions.chunk_changed(pos),
         }
+        self.loaded_chunk_changes
+            .push(LoadedChunkChange::Loaded(pos));
     }
 
     /// Returns whether the chunk at `pos` is currently loaded in memory or exists on disk.
@@ -1818,19 +1925,28 @@ impl Level {
             error!("Could not recover entity moves before deleting {pos:?}: {err}");
             return false;
         }
-        if self.is_chunk_loaded(&pos) || self.is_chunk_retained(&pos) {
+        if self.is_chunk_loaded(&pos) {
             return false;
         }
-        if let Entry::Occupied(entry) = self.loaded_entity_chunks.entry(pos) {
-            let chunk = entry.get();
-            // A read can leave a clean copy in the cache without activating it.
-            if chunk.live.load(Ordering::Acquire)
-                || chunk.is_dirty()
-                || Arc::strong_count(chunk) != 1
-            {
+        {
+            // Cached reads bypass `entity_reads`. Block new watchers until eviction
+            // so they can't take a weak reference to the outgoing chunk.
+            let Entry::Vacant(_unwatched) = self.chunk_watchers.entry(pos) else {
+                return false;
+            };
+            if self.has_loading_ticket(pos) {
                 return false;
             }
-            entry.remove();
+            if let Entry::Occupied(entry) = self.loaded_entity_chunks.entry(pos) {
+                let chunk = entry.get();
+                if chunk.live.load(Ordering::Acquire)
+                    || chunk.is_dirty()
+                    || Arc::strong_count(chunk) != 1
+                {
+                    return false;
+                }
+                entry.remove();
+            }
         }
         self.reset_chunk_files(pos).await.unwrap_or_else(|err| {
             error!("Failed to reset chunk {pos:?}: {err}");
@@ -2017,6 +2133,25 @@ impl Level {
         self.maintain_regions().await
     }
 
+    /// Publishes routes for new chunks without waiting for unrelated membership changes.
+    /// Loads that can merge or split regions still require full maintenance.
+    pub async fn publish_tick_chunks(
+        &self,
+        chunks: &FxHashSet<Vector2<i32>>,
+    ) -> Result<(), pumpkin_scheduler::SchedulerError> {
+        let mut publication = std::pin::pin!(self.maintain_regions_for(chunks.iter().copied()));
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut publication) {
+            return result;
+        }
+        if self
+            .regions
+            .try_publish_new_cells(chunks, |pos| self.is_chunk_loaded(&pos))?
+        {
+            return Ok(());
+        }
+        publication.await
+    }
+
     /// Loads the destination if needed and keeps its force ticket until the caller is done.
     pub async fn retain_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<FetchTicket> {
         self.fetch_chunk(pos, false).await.map(|(_, ticket)| ticket)
@@ -2102,7 +2237,7 @@ impl Level {
         let (sender, receiver) = mpsc::channel(ENTITY_CHUNK_CHANNEL_CAPACITY);
         let level = self.clone();
 
-        self.spawn_task(async move {
+        self.spawn_detached(async move {
             let cancel_notifier = level.cancel_token.cancelled();
 
             let fetch_task = async {
@@ -3080,7 +3215,7 @@ mod tests {
         .await?;
 
         // Publication must rebuild the scheduled marker from the persisted queues.
-        level.lock_scheduled_chunks().remove(&chunk);
+        level.lock_scheduled_chunks().remove(chunk);
         let ticket = timeout(limit, level.retain_chunk(chunk))
             .await?
             .ok_or("missing reload")?;
@@ -3418,7 +3553,7 @@ mod tests {
         }
         tick_level(&level, &mut ticks, &std::iter::once(pos).collect());
         assert_eq!(ticks.block_ticks.len(), 1);
-        assert!(!level.lock_scheduled_chunks().contains(&pos));
+        assert!(level.lock_scheduled_chunks().by_cell.is_empty());
         level.shutdown().await;
     }
 
@@ -3732,6 +3867,115 @@ mod tests {
         assert!(level.is_fluid_tick_scheduled(&overflow, &Fluid::WATER));
         drop(regions);
         drop(blocks);
+        level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_split_routes_new_and_cancelled_fluids_by_cell()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = TempDir::new()?;
+        let level = Level::from_root_folder(
+            &LevelConfig {
+                region_tick_scheduler: true,
+                ..LevelConfig::default()
+            },
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )?;
+        let first = BlockPos::new(-1025, 64, -1);
+        let fresh = BlockPos::new(-513, 64, -1);
+        let bridge = Vector2::new(-1, -1);
+        let last = BlockPos::new(0, 64, -1);
+        let [left, middle, right] = [first, fresh, last].map(|pos| pos.chunk_position());
+        let chunks = [left, middle, bridge, right];
+        for pos in chunks {
+            level.insert_loaded_chunk(pos, ChunkData::empty_sync(pos.x, pos.y));
+            set_entities_live(&level, pos, true);
+        }
+        level.maintain_regions_for(chunks).await?;
+        let active = Arc::new(chunks.into_iter().collect::<ActiveChunks>());
+        level.schedule_block_tick(&Block::REPEATER, first, 0, TickPriority::Normal);
+        level.schedule_fluid_tick(&Fluid::WATER, last, 0, TickPriority::Normal);
+        let blocks =
+            level.collect_chunk_ticks(&active, 0, &crate::region::DeferredRegions::default());
+        let (_, phase) = blocks.fluid_regions().next().ok_or("missing fluid phase")?;
+        assert_eq!(phase.original_region(left), phase.original_region(right));
+        assert!(blocks.block_claim(0).ok_or("missing block claim")?.start());
+
+        level.loaded_chunks.remove(&bridge);
+        level.maintain_regions_for([bridge]).await?;
+        assert_ne!(
+            level.regions.region_at(left),
+            level.regions.region_at(right)
+        );
+        phase.run_callbacks(&level, || {
+            level.schedule_fluid_tick(&Fluid::WATER, fresh, 0, TickPriority::Normal);
+        });
+
+        let cancelled = level.collect_region_fluids(&phase, left);
+        assert_eq!(cancelled.fluid_ticks.len(), 1);
+        assert_eq!(cancelled.fluid_ticks[0].position, fresh);
+        drop(cancelled);
+        for (region, expected) in [(right, last), (left, fresh)] {
+            let due = level.collect_region_fluids(&phase, region);
+            assert_eq!(due.fluid_ticks.len(), 1);
+            assert_eq!(due.fluid_ticks[0].position, expected);
+            assert!(due.fluid_claim(0).ok_or("missing fluid claim")?.start());
+        }
+        drop(blocks);
+        level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continuous_block_ticks_forget_an_unloaded_fluid_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = TempDir::new()?;
+        let level = Level::from_root_folder(
+            &LevelConfig {
+                region_tick_scheduler: true,
+                ..LevelConfig::default()
+            },
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )?;
+        let clock = BlockPos::new(0, 64, 0);
+        let water = BlockPos::new(1024, 64, 0);
+        let chunks = [clock.chunk_position(), water.chunk_position()];
+        let active = Arc::new(chunks.into_iter().collect::<ActiveChunks>());
+        for pos in chunks {
+            level.insert_loaded_chunk(pos, ChunkData::empty_sync(pos.x, pos.y));
+            set_entities_live(&level, pos, true);
+        }
+        let far = water.chunk_position();
+        level.schedule_fluid_tick(&Fluid::WATER, water, 20, TickPriority::Normal);
+        level.loaded_chunks.remove(&far);
+        for reloaded in [false, true] {
+            if reloaded {
+                level.insert_loaded_chunk(far, ChunkData::empty_sync(far.x, far.y));
+            }
+            level.maintain_regions_for(chunks).await?;
+            level.schedule_block_tick(&Block::REPEATER, clock, 0, TickPriority::Normal);
+            let batch =
+                level.collect_chunk_ticks(&active, 0, &crate::region::DeferredRegions::default());
+            assert!(batch.block_claim(0).ok_or("missing clock")?.start());
+            let mut regions = batch.fluid_regions();
+            let (pos, phase) = regions.next().ok_or("missing fluid phase")?;
+            assert_eq!(pos, clock.chunk_position());
+            assert!(
+                regions.next().is_none(),
+                "an empty replacement received a fluid turn"
+            );
+            assert!(
+                level
+                    .collect_region_fluids(&phase, pos)
+                    .fluid_ticks
+                    .is_empty()
+            );
+        }
         level.shutdown().await;
         Ok(())
     }
@@ -4286,6 +4530,10 @@ mod tests {
         let cached = level.get_entity_chunk(pos).await;
         assert!(!level.delete_chunk(pos).await);
         drop(cached);
+        level.mark_chunks_as_newly_watched(&[pos]);
+        assert!(!level.delete_stored_chunk(pos).await);
+        assert!(level.get_entity_chunk_sync(&pos).is_some());
+        assert!(level.mark_chunk_as_not_watched(pos));
         assert!(level.regions().region_at(pos).is_none());
         assert!(tokio::time::timeout(Duration::from_secs(5), level.delete_chunk(pos)).await?);
         assert!(!level.is_chunk_generated(pos).await);
