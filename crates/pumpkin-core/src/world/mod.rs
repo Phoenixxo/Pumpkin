@@ -5126,10 +5126,11 @@ impl World {
             Self::TAB_LIST_ADD_FLAGS
         };
 
+        let current = server.player_list_membership();
         let entries: Vec<_> = players
             .iter()
             .zip(&actions)
-            .filter(|(player, _)| server.is_player_list_entry_current(player))
+            .filter(|(player, _)| current(player))
             .map(|(player, actions)| java::client::play::Player {
                 uuid: player.gameprofile.id,
                 actions,

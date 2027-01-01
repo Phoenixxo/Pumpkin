@@ -612,7 +612,7 @@ impl PumpkinServer {
         }
 
         let kick_message = TextComponent::text("Server stopped");
-        for player in self.server.get_all_players() {
+        for player in self.server.player_sessions() {
             player.kick(DisconnectReason::Shutdown, &kick_message);
         }
 
@@ -736,26 +736,25 @@ impl PumpkinServer {
     fn spawn_bedrock_client_task(&self, client: Arc<BedrockClient>, tasks: &Arc<TaskTracker>) {
         let server = self.server.clone();
         tasks.spawn(async move {
-            let login_result = client.handle_login_sequence(&server).await;
-            match login_result {
-                PacketHandlerResult::Stop => {
-                    client.close().await;
-                    client.await_tasks().await;
-                }
-                PacketHandlerResult::ReadyToPlay(profile, config) => {
-                    if let Some((player, _world)) = server.add_player(
+            let player = match client.handle_login_sequence(&server).await {
+                PacketHandlerResult::Stop => None,
+                PacketHandlerResult::ReadyToPlay(profile, config) => server
+                    .add_player(
                         Arc::new(ClientPlatform::Bedrock(client.clone())),
                         profile,
                         Some(config),
-                    ) {
-                        client.progress_player_packets(&player).await;
-                        client.close().await;
-                        client.await_tasks().await;
-                        player.remove().await;
-                        player.save_on_disconnect(&server).await;
-                        server.remove_player(&player);
-                    }
-                }
+                    )
+                    .map(|(player, _)| player),
+            };
+            if let Some(player) = &player {
+                client.progress_player_packets(player).await;
+            }
+            client.close().await;
+            client.await_tasks().await;
+            if let Some(player) = player {
+                player.remove().await;
+                player.save_on_disconnect(&server).await;
+                server.remove_player(&player);
             }
         });
     }

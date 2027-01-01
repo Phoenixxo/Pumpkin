@@ -301,6 +301,56 @@ async fn a_regional_transfer_changes_rosters_before_waiting_for_a_save()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistent_simulated_login_reserves_the_profile_until_cancelled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        entity::{ai::test_support, player::simulated_player::SimulatedPlayer},
+        plugin::{EventPriority, player::player_login::PlayerLoginEvent},
+    };
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_util::{GameMode, math::vector3::Vector3};
+
+    async fn join(server: &Arc<Server>, name: &str) -> Result<Arc<SimulatedPlayer>, String> {
+        server
+            .spawn_simulated_player_with_persistence(
+                &server.get_world_from_dimension(&Dimension::OVERWORLD),
+                name,
+                Vector3::new(0.5, 64.0, 0.5),
+                GameMode::Survival,
+                true,
+            )
+            .await
+    }
+
+    struct RetryLogin;
+    impl EventRwHandler<PlayerLoginEvent> for RetryLogin {
+        fn handle<'a>(
+            &'a self,
+            server: &'a Arc<Server>,
+            event: &'a mut PlayerLoginEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.player.gameprofile.name == "Scout" {
+                    assert!(join(server, "scout").await.is_err());
+                    event.cancelled = true;
+                }
+            })
+        }
+    }
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    server
+        .plugin_manager
+        .register_blocking(Arc::new(RetryLogin), EventPriority::Normal, None);
+    assert!(join(&server, "Scout").await.is_err());
+    let player = join(&server, "scout").await?;
+    player.disconnect().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_retry_does_not_follow_a_reconnecting_player()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::entity::{EntityBase, r#type::from_type};
@@ -328,6 +378,7 @@ async fn a_mount_retry_does_not_follow_a_reconnecting_player()
         .remove_player(previous.player(), false)
         .await
         .ok_or("missing rider")?;
+    server.remove_player(previous.player());
     let current = join().await?;
     assert_eq!(
         previous.player().gameprofile.id,
@@ -480,11 +531,30 @@ async fn tab_list_cleanup_keeps_a_reconnected_players_entry()
             .await
             .is_some()
     );
+    server.remove_player(previous.player());
     let successor = spawn_player().await?;
     assert_eq!(
         previous.player().gameprofile.id,
         successor.player().gameprofile.id
     );
+    server.initialize_scoreboard(previous.player());
+    server.initialize_scoreboard(successor.player());
+    let sessions = server.player_sessions();
+    for session in [previous.player(), successor.player()] {
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|player| Arc::ptr_eq(player, session))
+                .count(),
+            1
+        );
+    }
+    server.forget_player(previous.player());
+    {
+        let current = server.player_list_membership();
+        assert!(!current(previous.player()));
+        assert!(current(successor.player()));
+    };
     world.broadcast_player_list_removal(previous.player());
 
     let marker = 2468;

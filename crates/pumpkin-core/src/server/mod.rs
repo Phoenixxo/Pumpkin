@@ -39,6 +39,7 @@ use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
+use pumpkin_data::translation;
 use pumpkin_scheduler::{CpuExecutor, CpuWorkClass};
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
@@ -243,6 +244,8 @@ pub struct Server {
     /// Datapack functions waiting for the tick requested by `/schedule`.
     pub scheduled_functions: Arc<crate::server::scheduler::ScheduledFunctionQueue>,
     tasks: TaskTracker,
+    // Periodic saves must finish before players disconnect.
+    pub(crate) tick_tasks: TaskTracker,
     pub runtime: tokio::runtime::Handle,
     /// Runs world and entity simulation on the simulation worker pool.
     pub simulation_executor: Arc<CpuExecutor>,
@@ -263,15 +266,15 @@ pub struct Server {
     world_info_writer: Arc<dyn WorldInfoWriter>,
 }
 
-/// Unload events can reenter the guest that requested the unload. Poll them
-/// in the caller's task so they inherit its admission. If the caller leaves,
-/// the server finishes the same tracked future instead of restarting cleanup.
-struct PendingWorldUnload<'a> {
+/// Poll on the caller's task so callbacks can reenter the guest. If the caller cancels,
+/// the server resumes the same future.
+struct PendingCleanup<'a> {
+    action: &'static str,
     runtime: &'a tokio::runtime::Handle,
     pending: Option<crate::plugin::BoxFuture<'static, Result<(), String>>>,
 }
 
-impl Future for PendingWorldUnload<'_> {
+impl Future for PendingCleanup<'_> {
     type Output = Result<(), String>;
 
     fn poll(
@@ -279,23 +282,24 @@ impl Future for PendingWorldUnload<'_> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         // Never resume a completed or panicking callback on another task.
-        let Some(mut unload) = self.pending.take() else {
+        let Some(mut cleanup) = self.pending.take() else {
             return std::task::Poll::Pending;
         };
-        let result = unload.as_mut().poll(cx);
+        let result = cleanup.as_mut().poll(cx);
         if result.is_pending() {
-            self.pending = Some(unload);
+            self.pending = Some(cleanup);
         }
         result
     }
 }
 
-impl Drop for PendingWorldUnload<'_> {
+impl Drop for PendingCleanup<'_> {
     fn drop(&mut self) {
-        if let Some(unload) = self.pending.take() {
+        if let Some(cleanup) = self.pending.take() {
+            let action = self.action;
             self.runtime.spawn(async move {
-                if let Err(error) = unload.await {
-                    error!("Failed to complete world unload: {error}");
+                if let Err(error) = cleanup.await {
+                    error!("Failed to complete {action}: {error}");
                 }
             });
         }
@@ -505,6 +509,7 @@ impl Server {
             debug_profiler: debug_profiler::DebugProfiler::new(),
             perf_profiler: perf_profiler::PerfProfiler::default(),
             tasks: TaskTracker::new(),
+            tick_tasks: TaskTracker::new(),
             stop_token: crate::STOP_INTERRUPT.child_token(),
             admission_closed: std::sync::RwLock::new(false),
             runtime: tokio::runtime::Handle::current(),
@@ -1063,12 +1068,21 @@ impl Server {
         // Closing storage retires owners permanently. Once started, finish removing
         // the world even if the command or plugin waiting for it is cancelled.
         let server = world_to_unload.server.upgrade().ok_or("Server stopped")?;
-        let unload = self
-            .tasks
-            .track_future(async move { server.finish_unload(world_to_unload).await });
-        PendingWorldUnload {
+        self.finish_cleanup("world unload", async move {
+            server.finish_unload(world_to_unload).await
+        })
+        .await
+    }
+
+    pub(crate) async fn finish_cleanup(
+        &self,
+        action: &'static str,
+        cleanup: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) -> Result<(), String> {
+        PendingCleanup {
+            action,
             runtime: &self.runtime,
-            pending: Some(Box::pin(unload)),
+            pending: Some(Box::pin(self.tasks.track_future(cleanup))),
         }
         .await
     }
@@ -1380,6 +1394,18 @@ impl Server {
         profile: GameProfile,
         config: Option<PlayerConfig>,
     ) -> Option<(Arc<Player>, Arc<World>)> {
+        let order = Arc::default();
+        if !self.player_data_storage.reserve_session(profile.id, &order) {
+            client.try_kick(
+                DisconnectReason::LoggedInOtherLocation,
+                &TextComponent::translate_cross(
+                    translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                    translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                    [],
+                ),
+            );
+            return None;
+        }
         let gamemode = self
             .defaultgamemode
             .lock()
@@ -1395,6 +1421,7 @@ impl Server {
             &world,
             gamemode,
         );
+        player.save_order = order;
 
         if let Some(mut nbt_data) = nbt {
             player.read_nbt(&mut nbt_data);
@@ -1447,6 +1474,7 @@ impl Server {
                 if !self.admit_player(&world, &player) {
                     player.kick(DisconnectReason::Shutdown, &TextComponent::text("Server stopped"));
                     player.client.clear_player();
+                    player.save_order.close_session();
                     return None;
                 }
                 Some({
@@ -1488,6 +1516,7 @@ impl Server {
             'cancelled: {
                 player.kick(DisconnectReason::Kicked, &event.kick_message);
                 player.client.clear_player();
+                player.save_order.close_session();
                 None
             }
         }}
@@ -1575,6 +1604,13 @@ impl Server {
             gamemode,
         );
         if persistent {
+            if self.get_player_by_name(name).is_some()
+                || !self
+                    .player_data_storage
+                    .reserve_session(id, &player.save_order)
+            {
+                return Err(format!("Player '{name}' is already online"));
+            }
             let server = self.clone();
             player = self
                 .runtime
@@ -1638,6 +1674,7 @@ impl Server {
         self.forget_player(player);
         // Break the Arc cycle between the player and its client.
         player.client.clear_player();
+        player.save_order.close_session();
     }
 
     /// Adds the player to `world` unless shutdown already closed admission.
@@ -1728,6 +1765,8 @@ impl Server {
         self.tasks.close();
         debug!("Awaiting tasks for server");
         self.tasks.wait().await;
+        self.tick_tasks.close();
+        self.tick_tasks.wait().await;
         debug!("Done awaiting tasks for server");
 
         info!("Starting worlds");
@@ -1963,17 +2002,41 @@ impl Server {
     }
 
     pub(crate) fn player_list(&self) -> Vec<Arc<Player>> {
+        self.players_by(|player| player.gameprofile.id)
+    }
+
+    // A reconnect and the closing session can share a UUID.
+    pub(crate) fn player_sessions(&self) -> Vec<Arc<Player>> {
+        self.players_by(Arc::as_ptr)
+    }
+
+    fn players_by<K: Eq + std::hash::Hash>(
+        &self,
+        key: impl Fn(&Arc<Player>) -> K,
+    ) -> Vec<Arc<Player>> {
         let mut players = self.get_all_players();
         let mut seen = FxHashSet::default();
         // Scoreboard recipients remain registered while a dimension change detaches them.
         players.extend(self.players.load().iter().cloned());
-        players.retain(|player| !player.client.closed() && seen.insert(player.gameprofile.id));
+        players.retain(|player| !player.client.closed() && seen.insert(key(player)));
         players
     }
 
     pub(crate) fn is_player_list_entry_current(&self, player: &Player) -> bool {
+        Self::is_current_recipient(player, || self.has_scoreboard_recipient(player))
+    }
+
+    // Login holds the visibility locks, so one roster snapshot covers the whole player list.
+    pub(crate) fn player_list_membership(&self) -> impl Fn(&Player) -> bool {
+        let registered: FxHashSet<_> = self.players.load().iter().map(Arc::as_ptr).collect();
+        move |player| {
+            Self::is_current_recipient(player, || registered.contains(&std::ptr::from_ref(player)))
+        }
+    }
+
+    fn is_current_recipient(player: &Player, registered: impl FnOnce() -> bool) -> bool {
         !player.client.closed()
-            && (self.has_scoreboard_recipient(player)
+            && (registered()
                 || player
                     .world()
                     .get_online_player_by_uuid(player.gameprofile.id)
@@ -2304,6 +2367,22 @@ impl Server {
         self.tick_worlds_at(None).await
     }
 
+    async fn finish_world_turns(&self) -> Result<(), crate::world::region::RegionAccessError> {
+        Self::drain_worlds(&self.worlds.load_full()).await
+    }
+
+    async fn drain_worlds(
+        worlds: &[Arc<World>],
+    ) -> Result<(), crate::world::region::RegionAccessError> {
+        let finished =
+            futures::future::join_all(worlds.iter().map(|world| world.finish_regional_ticks()))
+                .await;
+        for (world, result) in worlds.iter().zip(finished) {
+            Self::check_world_turn(world, result)?;
+        }
+        Ok(())
+    }
+
     async fn tick_worlds_at(
         self: &Arc<Self>,
         time: Option<pumpkin_world::region::RegionTickTime>,
@@ -2334,10 +2413,13 @@ impl Server {
         for (world, result) in worlds.iter().zip(results) {
             Self::check_world_turn(world, result)?;
         }
-        let server = self.clone();
-        self.simulation_executor
-            .run(move || server.player_data_storage.tick(&server))
-            .await?;
+        if self.player_data_storage.needs_snapshot(self) {
+            self.finish_world_turns().await?;
+            let server = self.clone();
+            self.simulation_executor
+                .run(move || server.player_data_storage.tick(&server))
+                .await?;
+        }
         Ok(())
     }
 

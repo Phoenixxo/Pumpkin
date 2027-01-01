@@ -939,6 +939,7 @@ pub struct Player {
     pub inbound_packets: SegQueue<RawPacket>,
     shoulders: Mutex<shoulders::Shoulders>,
     deferred_block_ack: Mutex<Option<DeferredBlockAck>>,
+    pub(crate) save_order: Arc<crate::data::player_server::PlayerSaveOrder>,
 }
 
 use base64::prelude::*;
@@ -1198,6 +1199,7 @@ impl Player {
             carried_item: Mutex::new(None),
             experience_pick_up_delay: Mutex::new(0),
             deferred_block_ack: Mutex::new(None),
+            save_order: Arc::default(),
             teleport_id_count: AtomicI32::new(0),
             teleport_issued_tick: AtomicI32::new(0),
             is_changing_dimension: AtomicBool::new(false),
@@ -1695,16 +1697,31 @@ impl Player {
         {
             return Ok(());
         }
-        // Inventory-close callbacks can still credit kills until removal finishes.
-        self.remove().await;
-        let result = if persist {
-            let kills = std::mem::take(&mut *self.pending_kills.write().await);
-            self.save_with_kills(server, kills).await
-        } else {
-            Ok(())
-        };
-        server.remove_player(self);
-        result
+        // Reserve the profile before removal makes it available for another login.
+        if persist
+            && !server
+                .player_data_storage
+                .reserve_session(self.gameprofile.id, &self.save_order)
+        {
+            self.disconnecting_simulated.store(false, Ordering::Release);
+            return Err("Another session is using this player profile".to_owned());
+        }
+        let player = self.clone();
+        let owner = server.clone();
+        server
+            .finish_cleanup("simulated player disconnect", async move {
+                // Inventory callbacks can still credit kills during removal.
+                player.remove().await;
+                let result = if persist {
+                    let kills = std::mem::take(&mut *player.pending_kills.write().await);
+                    player.save_with_kills(&owner, kills).await
+                } else {
+                    Ok(())
+                };
+                owner.remove_player(&player);
+                result
+            })
+            .await
     }
 
     // The connection task waits for in-flight rewards. A reward callback
@@ -12041,6 +12058,49 @@ mod tests {
         }
         drop(held);
         tokio::time::timeout(Duration::from_secs(5), pairing).await?;
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_persistent_simulated_player_cannot_rejoin_during_disconnect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support;
+        use pumpkin_data::dimension::Dimension;
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let join = || {
+            server.spawn_simulated_player_with_persistence(
+                &world,
+                "Persistence",
+                Vector3::new(0.5, 64.0, 0.5),
+                GameMode::Survival,
+                true,
+            )
+        };
+        let first = join().await?;
+        first.player().set_experience_level(7, false);
+        let reward = first.player().pending_kills.read().await;
+        let mut leaving = Box::pin(first.player().disconnect_simulated(&server, true));
+        assert!(futures::poll!(&mut leaving).is_pending());
+        assert!(!first.is_connected());
+        assert!(join().await.is_err());
+        drop(leaving);
+        drop(reward);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .player_data_storage
+                .has_session(first.player().gameprofile.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let second = join().await?;
+        assert_eq!(second.player().get_experience_level(), 7);
+        second.disconnect().await?;
         server.shutdown().await;
         Ok(())
     }
