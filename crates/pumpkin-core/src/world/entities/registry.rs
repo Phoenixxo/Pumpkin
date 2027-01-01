@@ -8,7 +8,7 @@ use crate::entity::EntityBase;
 
 use super::EntityIndex;
 
-const COMPACT_MIN_SLOTS: usize = 256;
+pub(super) const COMPACT_MIN_SLOTS: usize = 256;
 
 #[derive(Default)]
 struct LiveEntities {
