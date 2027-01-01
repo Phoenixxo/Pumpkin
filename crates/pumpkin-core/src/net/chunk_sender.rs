@@ -19,7 +19,7 @@ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 use pumpkin_world::level::{Level, SyncChunk};
 
 use crate::net::ClientPlatform;
-use crate::net::java::{Enqueued, JavaClient};
+use crate::net::java::{ChunkFrame, Enqueued, JavaClient};
 
 const MIN_CHUNKS_PER_TICK: f32 = 0.01;
 const MAX_CHUNKS_PER_TICK: f32 = 64.0;
@@ -128,6 +128,7 @@ pub struct PreparedBatch {
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
+    frame: Arc<ChunkFrame>,
     pub chunk_ref: Weak<ChunkData>,
     block_revision: u64,
 }
@@ -146,6 +147,7 @@ impl EncodedChunk {
         Some(Self {
             position: candidate.position,
             payload: Bytes::from(chunk_buf),
+            frame: Arc::default(),
             chunk_ref: Arc::downgrade(chunk),
             block_revision,
         })
@@ -688,8 +690,12 @@ impl ChunkSender {
             }
 
             let enqueued = match client {
-                ClientPlatform::Java(java_client) => java_client
-                    .try_enqueue_packet_data_tracked(chunk.payload.clone(), batch_start.as_ref()),
+                ClientPlatform::Java(java_client) => java_client.enqueue_chunk(
+                    chunk.payload.clone(),
+                    batch_start.as_ref(),
+                    &chunk.frame,
+                    || true,
+                ),
                 ClientPlatform::Bedrock(_) => {
                     client.try_enqueue_packet(chunk.payload.clone());
                     Enqueued::Queued
@@ -851,6 +857,7 @@ mod tests {
         let encoded = EncodedChunk {
             position: center.position,
             payload: Bytes::new(),
+            frame: Arc::default(),
             chunk_ref: Arc::downgrade(&center.chunk),
             block_revision: center.chunk.section.block_revision(),
         };
@@ -879,6 +886,7 @@ mod tests {
                 EncodedChunk {
                     position: candidate.position,
                     payload: Bytes::new(),
+                    frame: Arc::default(),
                     chunk_ref: Arc::downgrade(&candidate.chunk),
                     block_revision: candidate.chunk.section.block_revision(),
                 },
@@ -929,6 +937,7 @@ mod tests {
                 EncodedChunk {
                     position: candidate.position,
                     payload: Bytes::from_static(b"cached"),
+                    frame: Arc::default(),
                     chunk_ref: Arc::downgrade(&candidate.chunk),
                     block_revision: candidate.chunk.section.block_revision(),
                 },

@@ -346,11 +346,12 @@ type PendingBedrockMove = (
     Arc<TrackedEntity>,
     pumpkin_protocol::bedrock::client::CMovePlayer,
 );
-type PlayerMoveShard = (Vec<Vec<Bytes>>, Vec<PendingBedrockMove>);
+type JavaMove = (Bytes, Option<Bytes>);
+type PlayerMoveShard = (Vec<Vec<JavaMove>>, Vec<PendingBedrockMove>);
 
 struct PendingPlayerMoveEncoded {
     seq: u64,
-    java: Option<(Bytes, Option<Bytes>)>,
+    java: Option<JavaMove>,
     bedrock: Option<pumpkin_protocol::bedrock::client::CMovePlayer>,
 }
 
@@ -673,7 +674,7 @@ impl TrackedEntity {
                 continue;
             }
             if !observed && client.version.load() == CURRENT_MC_VERSION {
-                client.try_enqueue_unobserved_pair(first.clone(), second.cloned());
+                client.enqueue_unobserved_update(first, second);
             } else {
                 client.try_enqueue_packet(first.clone());
                 if let Some(second) = second {
@@ -3343,16 +3344,9 @@ impl EntityTracker {
                                 }
                                 if client.version.load() == CURRENT_MC_VERSION {
                                     if let Some(&idx) = snapshot_by_uuid.get(viewer_uuid) {
-                                        let slot = &mut local[idx];
-                                        slot.push(first.clone());
-                                        if let Some(second) = &second {
-                                            slot.push(second.clone());
-                                        }
+                                        local[idx].push((first.clone(), second.clone()));
                                     } else {
-                                        client.try_enqueue_unobserved_pair(
-                                            first.clone(),
-                                            second.clone(),
-                                        );
+                                        client.enqueue_unobserved_update(&first, second.as_ref());
                                     }
                                 } else {
                                     client.try_enqueue_packet(first.clone());
@@ -3392,7 +3386,7 @@ impl EntityTracker {
                             return;
                         }
                         if let Some(client) = players[idx].client.java() {
-                            client.try_enqueue_unobserved_batch(packets);
+                            client.enqueue_unobserved_moves(&packets);
                         }
                     });
             }

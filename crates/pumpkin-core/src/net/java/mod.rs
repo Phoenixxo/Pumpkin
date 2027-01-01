@@ -45,7 +45,7 @@ use tokio::{
     sync::oneshot,
 };
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    sync::mpsc::{Receiver, Sender},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -71,7 +71,7 @@ pub mod versions;
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
     ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, PacketGroup,
-    TickPackets, Transform, Transformed, reserve_bytes, run_outgoing_packet_writer, wait_for_write,
+    TickPackets, Transform, Transformed, run_outgoing_packet_writer, wait_for_write,
 };
 pub use versions::JavaVersions;
 
@@ -90,9 +90,7 @@ use pending::PendingConnection;
 
 use crate::entity::player::Player;
 use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure};
-use crate::net::{
-    ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
-};
+use crate::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
 use crate::plugin::server::packet::PacketSentEvent;
@@ -160,6 +158,8 @@ fn finish_outgoing_event(
     Transformed { packet, extras }
 }
 
+pub(super) use outgoing::ChunkFrame;
+
 /// Regions can still be broadcasting after the server has flushed the tick.
 pub(crate) struct PacketBatch(Vec<Arc<ClientPlatform>>);
 
@@ -168,7 +168,7 @@ impl PacketBatch {
         let mut batch = Self(Vec::with_capacity(players.size_hint().0));
         for player in players {
             if let Some(java) = player.client.java() {
-                java.tick_packets.lock().holds += 1;
+                java.tick_packets.with_buffer(|buffer| buffer.holds += 1);
                 batch.0.push(player.client.clone());
             }
         }
@@ -180,11 +180,7 @@ impl Drop for PacketBatch {
     fn drop(&mut self) {
         for client in &self.0 {
             if let Some(java) = client.java() {
-                let mut buffer = java.tick_packets.lock();
-                buffer.holds -= 1;
-                if buffer.holds == 0 && java.tick_packets.flush_holds.load(Ordering::Acquire) == 0 {
-                    buffer.submit(java);
-                }
+                java.finish_packet_batch();
             }
         }
     }
@@ -216,13 +212,14 @@ pub struct JavaClient {
     pub(crate) world_transfers: TaskTracker,
     /// A collection of tasks associated with this client. The tasks await completion when removing the client.
     tasks: TaskTracker,
+    task_scope: pumpkin_scheduler::WaitScope,
     rt_handle: tokio::runtime::Handle,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
     /// Per-connection FIFO of serialized packets (vanilla Netty eventLoop).
-    /// Unbounded like vanilla; `MAX_PENDING_BYTES` is the limit.
-    outgoing_packet_queue_send: UnboundedSender<OutgoingPacket>,
-    outgoing_packet_queue_recv: Option<UnboundedReceiver<OutgoingPacket>>,
+    /// Flushes and callbacks count toward the command limit even without payload bytes.
+    outgoing_packet_queue_send: Sender<OutgoingPacket>,
+    outgoing_packet_queue_recv: Option<Receiver<OutgoingPacket>>,
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
     /// The packet encoder for outgoing packets.
@@ -286,7 +283,7 @@ impl JavaClient {
         gameprofile: GameProfile,
         config: PlayerConfig,
     ) -> Self {
-        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        let (send, recv) = tokio::sync::mpsc::channel(outgoing::MAX_PENDING_COMMANDS);
 
         Self {
             id: pending.id,
@@ -295,11 +292,13 @@ impl JavaClient {
             server_address: pending.server_address,
             address: pending.address,
             connection_state: pending.connection_state,
+            tick_packets: Arc::default(),
             close_token: pending.close_token,
             spawn_pending: AtomicBool::new(false),
             join_event: AtomicCell::new(JoinEventState::Pending),
             world_transfers: TaskTracker::new(),
             tasks: TaskTracker::new(),
+            task_scope: pumpkin_scheduler::WaitScope::default(),
             rt_handle: tokio::runtime::Handle::current(),
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
@@ -325,7 +324,6 @@ impl JavaClient {
             above_ground_tick_count: AtomicI32::new(0),
             client_vehicle_is_floating: AtomicBool::new(false),
             above_ground_vehicle_tick_count: AtomicI32::new(0),
-            tick_packets: Arc::default(),
             writer_in_transform: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -354,19 +352,13 @@ impl JavaClient {
             |holds| holds.checked_sub(1),
         );
         if previous == Ok(1) {
-            self.flush_channel();
+            self.finish_packet_tick();
         }
     }
 
     /// Flushes Channel even while suspended.
     pub fn flush_channel(&self) {
-        if !self.send_ordered(OutgoingPacket::Flush, false) && !self.close_token.is_cancelled() {
-            warn!(
-                "Failed to queue flush for client {}: channel closed",
-                self.id
-            );
-            self.close();
-        }
+        self.send_ordered(OutgoingPacket::Flush, false);
     }
 
     /// Drops the player again when joining failed.
@@ -516,7 +508,11 @@ impl JavaClient {
         }
     }
 
+    /// Waits for the connection's tasks unless the caller is one of them.
     pub async fn await_tasks(&self) {
+        if self.task_scope.is_current() {
+            return;
+        }
         self.tasks.close();
         self.tasks.wait().await;
     }
@@ -534,7 +530,10 @@ impl JavaClient {
         if self.close_token.is_cancelled() {
             None
         } else {
-            Some(self.tasks.spawn_on(task, &self.rt_handle))
+            Some(
+                self.tasks
+                    .spawn_on(self.task_scope.track(task), &self.rt_handle),
+            )
         }
     }
 
@@ -544,7 +543,7 @@ impl JavaClient {
         // A handler calling back into this client cannot wait for its own writer. Checked
         // before `ChunkSend` and the encoding, which the retry would repeat. Unreported
         // chunks count as deferred.
-        if self.writer_in_transform.load(Ordering::Acquire) {
+        if self.writer_busy() {
             return outcome;
         }
         let player = self.player.load_full();
@@ -680,18 +679,50 @@ impl JavaClient {
         &self,
         packet_data: Bytes,
         observe: bool,
-    ) -> Option<(Bytes, usize, Option<Transform>)> {
+    ) -> Option<(Bytes, Option<Transform>)> {
         if self.close_token.is_cancelled() {
             return None;
         }
-        let transform = self.outgoing_transform(observe);
-        let packet_len = self.reserve_bytes(packet_data.len())?;
-        Some((packet_data, packet_len, transform))
+        self.reserve_bytes(packet_data.len())?;
+        Some((packet_data, self.outgoing_transform(observe)))
     }
 
     /// Adds `packet_len` to the pending bytes. `None` (and the connection closed) on overflow.
     fn reserve_bytes(&self, packet_len: usize) -> Option<usize> {
-        reserve_bytes(&self.pending_bytes, &self.close_token, self.id, packet_len)
+        if self.tick_packets.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Err(bytes) = super::try_reserve(&self.pending_bytes, packet_len) {
+            self.reject_outgoing(Some(bytes));
+            return None;
+        }
+        Some(packet_len)
+    }
+
+    pub(crate) fn reject_outgoing(&self, overflow: Option<usize>) {
+        if !super::defer_disconnect(
+            &self.tick_packets.closing,
+            &self.close_token,
+            &self.rt_handle,
+        ) {
+            return;
+        }
+        if let Some(bytes) = overflow {
+            warn!(
+                "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
+                self.id,
+                bytes,
+                crate::net::MAX_PENDING_BYTES
+            );
+        } else if self.outgoing_packet_queue_send.is_closed() {
+            warn!("Client {} outbound packet queue closed", self.id);
+        } else {
+            warn!(
+                "Client {} exceeded the limit of {} queued commands. Closing connection.",
+                self.id,
+                self.outgoing_packet_queue_send.max_capacity()
+            );
+        }
     }
 
     /// `PacketSentEvent` for clients the multiversion plugin admitted below
@@ -758,8 +789,8 @@ impl JavaClient {
         }
         let first = self.outgoing_transform(true);
         if first.is_none() && power.is_none() {
-            if let Some(len) = self.reserve_bytes(data.len()) {
-                self.queue_outgoing(OutgoingPacket::normal(data), len);
+            if self.reserve_bytes(data.len()).is_some() {
+                self.queue_outgoing(OutgoingPacket::normal(data));
             }
             return;
         }
@@ -827,17 +858,14 @@ impl JavaClient {
                 }
             })
         });
-        self.queue_outgoing(
-            OutgoingPacket::Data {
-                data,
-                reserved,
-                group,
-                transform: Some(transform),
-                completion: None,
-                chunk_batch: None,
-            },
+        self.queue_outgoing(OutgoingPacket::Data {
+            data,
             reserved,
-        );
+            group,
+            transform: Some(transform),
+            completion: None,
+            chunk_batch: None,
+        });
     }
 
     #[cfg(test)]
@@ -854,55 +882,16 @@ impl JavaClient {
     /// `PacketSentEvent` cancel happens later, on the writer; see
     /// [`Self::try_enqueue_packet_data_tracked`] to learn about it.
     pub fn try_enqueue_packet_data(&self, packet_data: Bytes) -> bool {
-        let Some((packet_data, packet_len, transform)) =
-            self.reserve_pending_bytes(packet_data, true)
-        else {
+        let Some((packet_data, transform)) = self.reserve_pending_bytes(packet_data, true) else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
-    }
-
-    /// Fast path for unobserved current-version play packets (e.g. player movement + head yaw),
-    /// reserving bytes and locking `tick_packets` once for both packets.
-    pub(crate) fn try_enqueue_unobserved_pair(&self, first: Bytes, second: Option<Bytes>) -> bool {
-        if self.close_token.is_cancelled() {
-            return false;
-        }
-        let total_len = first.len() + second.as_ref().map_or(0, Bytes::len);
-        let Some(reserved) = self.reserve_bytes(total_len) else {
-            return false;
-        };
-        let sent = self.send_ordered_pair(first, second);
-        if !sent {
-            decrement_pending_bytes(&self.pending_bytes, reserved);
-        }
-        sent
-    }
-
-    /// Fast path for a pre-collected batch of small unobserved current-version play packets,
-    /// reserving bytes and locking `tick_packets` once for the entire viewer batch.
-    pub(crate) fn try_enqueue_unobserved_batch(&self, packets: Vec<Bytes>) -> bool {
-        if packets.is_empty() || self.close_token.is_cancelled() {
-            return false;
-        }
-        let total_len: usize = packets.iter().map(Bytes::len).sum();
-        let Some(reserved) = self.reserve_bytes(total_len) else {
-            return false;
-        };
-        let unsent = self.send_ordered_batch(packets, reserved);
-        if unsent > 0 {
-            decrement_pending_bytes(&self.pending_bytes, unsent);
-        }
-        unsent == 0
+        self.queue_outgoing(OutgoingPacket::normal(packet_data).with_transform(transform))
     }
 
     /// Queues the start and returns a prerequisite for the rest of the batch.
     pub(super) fn try_enqueue_chunk_batch_start(&self) -> Option<Arc<ChunkBatch>> {
         let data = self.serialize_packet(&CChunkBatchStart).ok()?;
-        let (data, len, transform) = self.reserve_pending_bytes(data, true)?;
+        let (data, transform) = self.reserve_pending_bytes(data, true)?;
         let batch = Arc::new(ChunkBatch::new(transform.is_none()));
         let mut packet = OutgoingPacket::normal(data);
         if transform.is_some() {
@@ -910,7 +899,7 @@ impl JavaClient {
                 .with_transform(transform)
                 .with_chunk_batch(ChunkBatchPacket::Start(batch.clone()));
         }
-        self.queue_outgoing(packet, len).then_some(batch)
+        self.queue_outgoing(packet).then_some(batch)
     }
 
     pub(super) fn try_enqueue_chunk_batch_end(
@@ -922,33 +911,59 @@ impl JavaClient {
         let Ok(end) = self.serialize_packet(&CChunkBatchEnd::new(queued)) else {
             return Enqueued::Dropped;
         };
-        self.try_enqueue_tracked(end, Some(ChunkBatchPacket::End(batch.clone(), queued)))
+        self.try_enqueue_tracked(
+            end,
+            Some(ChunkBatchPacket::End(batch.clone(), queued)),
+            None,
+            false,
+            || true,
+        )
     }
 
     /// Tracks packets that can still be dropped by the writer. The result resolves to
     /// `true` once written and `false` when cancelled or skipped.
-    pub(super) fn try_enqueue_packet_data_tracked(
+    pub(super) fn try_enqueue_packet_data_tracked(&self, packet_data: Bytes) -> Enqueued {
+        self.try_enqueue_tracked(packet_data, None, None, false, || true)
+    }
+
+    pub(super) fn enqueue_chunk(
         &self,
-        packet_data: Bytes,
+        data: Bytes,
         batch: Option<&Arc<ChunkBatch>>,
+        frame: &Arc<ChunkFrame>,
+        current: impl FnOnce() -> bool,
     ) -> Enqueued {
         self.try_enqueue_tracked(
-            packet_data,
+            data,
             batch.map(|batch| ChunkBatchPacket::Chunk(batch.clone())),
+            Some(frame),
+            false,
+            current,
         )
     }
 
     pub(crate) fn try_enqueue_position_sync(&self, data: Bytes) -> Enqueued {
-        self.try_enqueue_tracked(data, None)
+        self.try_enqueue_packet_data_tracked(data)
     }
 
-    fn try_enqueue_tracked(&self, data: Bytes, batch: Option<ChunkBatchPacket>) -> Enqueued {
-        let Some((packet_data, packet_len, transform)) = self.reserve_pending_bytes(data, true)
-        else {
+    pub(super) fn writer_busy(&self) -> bool {
+        self.writer_in_transform.load(Ordering::Acquire)
+    }
+
+    fn try_enqueue_tracked(
+        &self,
+        data: Bytes,
+        batch: Option<ChunkBatchPacket>,
+        frame: Option<&Arc<ChunkFrame>>,
+        confirm: bool,
+        current: impl FnOnce() -> bool,
+    ) -> Enqueued {
+        let Some((packet_data, transform)) = self.reserve_pending_bytes(data, true) else {
             return Enqueued::Dropped;
         };
+        let observed = transform.is_some();
         let (mut packet, outcome) =
-            if transform.is_none() && batch.as_ref().is_none_or(ChunkBatchPacket::has_started) {
+            if !confirm && !observed && batch.as_ref().is_none_or(ChunkBatchPacket::has_started) {
                 (OutgoingPacket::normal(packet_data), Enqueued::Queued)
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -957,10 +972,17 @@ impl JavaClient {
                     Enqueued::Tracked(rx),
                 )
             };
+        if !observed
+            && let Some(frame) = frame
+            && self.version.load() == CURRENT_MC_VERSION
+            && let OutgoingPacket::Data { group, .. } = &mut packet
+        {
+            *group = PacketGroup::Chunk(frame.clone());
+        }
         if let Some(batch) = batch {
             packet = packet.with_chunk_batch(batch);
         }
-        if self.queue_outgoing(packet, packet_len) {
+        if self.send_ordered_if(packet, true, current) {
             outcome
         } else {
             Enqueued::Dropped
@@ -974,7 +996,7 @@ impl JavaClient {
         packet_data: Bytes,
         still_current: impl FnOnce() -> bool + Send + 'static,
     ) -> bool {
-        let Some((data, len, transform)) = self.reserve_pending_bytes(packet_data, true) else {
+        let Some((data, transform)) = self.reserve_pending_bytes(packet_data, true) else {
             return false;
         };
         let transform = transform.map(|transform| -> Transform {
@@ -988,21 +1010,16 @@ impl JavaClient {
                 })
             })
         });
-        self.queue_outgoing(OutgoingPacket::normal(data).with_transform(transform), len)
+        self.queue_outgoing(OutgoingPacket::normal(data).with_transform(transform))
     }
 
     /// Like [`Self::try_enqueue_packet_data`] but does not fire `PacketSentEvent` for
     /// current-version clients. For packets that a plugin already observed itself.
     pub fn try_enqueue_packet_data_unobserved(&self, packet_data: Bytes) -> bool {
-        let Some((packet_data, packet_len, transform)) =
-            self.reserve_pending_bytes(packet_data, false)
-        else {
+        let Some((packet_data, transform)) = self.reserve_pending_bytes(packet_data, false) else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
+        self.queue_outgoing(OutgoingPacket::normal(packet_data).with_transform(transform))
     }
 
     /// Queues an already-formatted raw Java packet (`packet_id` + client-version `payload`)
@@ -1015,28 +1032,14 @@ impl JavaClient {
         let Some(packet_data) = frame_packet(packet_id, payload) else {
             return false;
         };
-        let Some(packet_len) = self.reserve_bytes(packet_data.len()) else {
+        if self.reserve_bytes(packet_data.len()).is_none() {
             return false;
-        };
-        self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len)
+        }
+        self.queue_outgoing(OutgoingPacket::normal(packet_data))
     }
 
-    /// `false` once the writer is gone. Then the connection is closed.
-    fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
-        if self.send_ordered(packet, true) {
-            return true;
-        }
-        decrement_pending_bytes(&self.pending_bytes, packet_len);
-        // It is expected that the packet will fail if closed
-        if !self.close_token.is_cancelled() {
-            warn!(
-                "Failed to add packet to the outgoing packet queue for client {}: channel closed",
-                self.id
-            );
-            // Connection to the client closed since the stream is in an unknown state
-            self.close();
-        }
-        false
+    fn queue_outgoing(&self, packet: OutgoingPacket) -> bool {
+        self.send_ordered(packet, true)
     }
 
     pub async fn await_close_interrupt(&self) {
@@ -1076,10 +1079,8 @@ impl JavaClient {
                 OutgoingPacket::normal(data).with_transform(transform),
                 false,
             ) {
-                decrement_pending_bytes(&self.pending_bytes, packet_len);
-                // Expected: the writer task is already gone.
                 debug!(
-                    "Disconnect packet for client {} dropped: outgoing packet queue closed",
+                    "Disconnect packet for client {} dropped: writer unavailable",
                     self.id
                 );
             }
@@ -1142,15 +1143,12 @@ impl JavaClient {
         make: fn(Bytes, oneshot::Sender<bool>) -> OutgoingPacket,
         reentrant: bool,
     ) -> bool {
-        let Some((packet, packet_len, transform)) = self.reserve_pending_bytes(packet, true) else {
+        let Some((packet, transform)) = self.reserve_pending_bytes(packet, true) else {
             return false;
         };
 
         let (completion_tx, completion_rx) = oneshot::channel();
-        if !self.queue_outgoing(
-            make(packet, completion_tx).with_transform(transform),
-            packet_len,
-        ) {
+        if !self.queue_outgoing(make(packet, completion_tx).with_transform(transform)) {
             return false;
         }
 
@@ -1250,22 +1248,14 @@ impl JavaClient {
         });
     }
 
-    /// Closes the connection to the client.
-    ///
-    /// This function marks the connection as closed using an atomic flag. It's generally preferable
-    /// to use the `kick` function if you want to send a specific message to the client explaining the reason for the closure.
-    /// However, use `close` in scenarios where sending a message is not critical or might not be possible (e.g., sudden connection drop).
-    ///
-    /// # Notes
-    ///
-    /// This function does not attempt to send any disconnect packets to the client.
-    /// Packets already queued are still written and flushed, bounded by `DISCONNECT_FLUSH_TIMEOUT`.
+    /// Closes the connection without sending a disconnect packet. Use `kick` to send a reason.
+    /// The writer has up to `DISCONNECT_FLUSH_TIMEOUT` to flush queued packets.
     pub fn close(&self) {
         self.close_token.cancel();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.close_token.is_cancelled()
+        self.tick_packets.closing.load(Ordering::Acquire) || self.close_token.is_cancelled()
     }
 
     #[expect(clippy::too_many_lines)]
