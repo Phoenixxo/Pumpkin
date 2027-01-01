@@ -5797,6 +5797,7 @@ impl Entity {
             {
                 return None;
             }
+            let _transfer = current_world.admit_transfer(world)?;
             self.invalidate_pending_teleports();
             let transition = TeleportTransition::absolute(world.clone(), position, yaw, pitch);
             return self

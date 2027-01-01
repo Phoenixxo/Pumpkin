@@ -261,16 +261,33 @@ async fn a_player_portal_keeps_the_exit_loaded_during_admission()
 #[tokio::test]
 async fn a_regional_transfer_changes_rosters_before_waiting_for_a_save()
 -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = crate::entity::ai::test_support::regional_server(&folder).await?;
+    transfer_during_save(&server).await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ordered_transfer_cannot_pause_between_rosters() -> Result<(), Box<dyn std::error::Error>>
+{
+    let folder = tempfile::tempdir()?;
+    let server = crate::entity::ai::test_support::server(&folder).await?;
+    transfer_during_save(&server).await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+async fn transfer_during_save(
+    server: &std::sync::Arc<crate::server::Server>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use crate::entity::ai::test_support;
     use pumpkin_data::dimension::Dimension;
     use pumpkin_world::chunk::ChunkData;
     use std::time::Duration;
-
-    let folder = tempfile::tempdir()?;
-    let server = test_support::regional_server(&folder).await?;
     let source = server.get_world_from_dimension(&Dimension::OVERWORLD);
     let destination = server.create_world("arena".into(), Dimension::OVERWORLD);
-    let (player, _peer) = test_support::java_sound_recipient(&server, &source, "Transfer")?;
+    let (player, _peer) = test_support::java_sound_recipient(server, &source, "Transfer")?;
     let id = player.gameprofile.id;
     let pos = BlockPos::new(2, 64, 2);
     let chunk = pos.chunk_position();

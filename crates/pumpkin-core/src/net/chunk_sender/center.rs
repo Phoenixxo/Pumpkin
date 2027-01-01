@@ -19,6 +19,14 @@ pub struct CenterChunkReservation {
 }
 
 impl CenterChunkReservation {
+    pub(crate) fn reserve(player: &Arc<Player>) -> Self {
+        let mut sender = player
+            .chunk_sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::claim(player, &mut sender)
+    }
+
     /// Returns `None` if a send is in progress, even from a callback on that send.
     pub(crate) fn reserve_if_idle(player: &Arc<Player>) -> Option<Self> {
         let mut sender = player

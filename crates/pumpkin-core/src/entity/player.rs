@@ -894,6 +894,7 @@ pub struct Player {
     /// A queued transfer belongs to one visit to a world. Teleports within
     /// that world reset chunk delivery but leave this counter unchanged.
     world_change_count: AtomicU32,
+    pub(crate) respawning: AtomicBool,
     pub has_played_before: AtomicBool,
     root_vehicle_uuid: AtomicCell<Option<Uuid>>,
     pub chat_session: Arc<Mutex<ChatSession>>,
@@ -1261,6 +1262,7 @@ impl Player {
             held_chunk_tickets: Mutex::new(None),
             chunk_send_epoch: AtomicU32::new(0),
             world_change_count: AtomicU32::new(0),
+            respawning: AtomicBool::new(false),
             last_sent_xp: AtomicI32::new(-1),
             last_sent_health: AtomicI32::new(-1),
             last_sent_food: AtomicU8::new(0),
@@ -5620,7 +5622,7 @@ impl Player {
         }
     }
 
-    pub async fn unload_watched_chunks(&self, world: &Arc<World>) {
+    fn detach_watched_chunks(&self, world: &World) -> Vec<Vector2<i32>> {
         let radial_chunks = {
             let _sender = self
                 .chunk_sender
@@ -5633,17 +5635,24 @@ impl Player {
                 ))
                 .all_chunks_within()
         };
-        let level = &world.level;
-        let chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks);
-        // A retiring region can cancel a suspended transfer between roster updates.
-        // Leave the save to a separate task and queue unloads before the respawn.
-        if pumpkin_scheduler::RegionContext::current().is_some() {
-            for chunk in &chunks_to_clean {
-                self.try_send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y));
-            }
-            chunker::schedule_chunk_cleanup(world, chunks_to_clean);
-            return;
+        world.level.mark_chunks_as_not_watched(radial_chunks)
+    }
+
+    // Unload packets must precede the respawn. Waiting for disk here could strand a player
+    // between worlds if the transfer is cancelled.
+    pub(crate) fn unload_for_transfer(&self, world: &Arc<World>) {
+        let chunks = self.detach_watched_chunks(world);
+        for chunk in &chunks {
+            self.try_send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y));
         }
+        chunker::schedule_chunk_cleanup(world, chunks);
+    }
+
+    pub async fn unload_watched_chunks(&self, world: &Arc<World>) {
+        if pumpkin_scheduler::RegionContext::current().is_some() {
+            return self.unload_for_transfer(world);
+        }
+        let chunks_to_clean = self.detach_watched_chunks(world);
         self.clean_unwatched_chunks(world, chunks_to_clean.clone())
             .await;
         for chunk in &chunks_to_clean {
@@ -5687,6 +5696,9 @@ impl Player {
         pitch: Option<f32>,
         cause: TeleportCause,
     ) -> bool {
+        let Some(_admission) = self.world().admit_transfer(&new_world) else {
+            return false;
+        };
         self.teleport_world_from(
             TeleportTransition::absolute(new_world, position, yaw, pitch),
             cause,
@@ -5707,9 +5719,12 @@ impl Player {
         revision: u64,
     ) {
         let source = self.world();
-        if let Some(player_arc) = source.get_player_by_uuid(self.gameprofile.id) {
+        if let Some(player_arc) = source.get_player_by_uuid(self.gameprofile.id)
+            && let Some(admission) = source.admit_transfer(&transition.new_world)
+        {
+            // Keep both worlds loaded even if the vehicle arrives before its rider's task starts.
             self.spawn_task(async move {
-                // Keep the exit loaded while the player waits for both regions.
+                let _admission = admission;
                 let _ticket = ticket;
                 player_arc
                     .teleport_world_from(transition, cause, vehicle_id, Some(source), revision)
@@ -5779,7 +5794,7 @@ impl Player {
             .players_in_credits
             .load()
             .iter()
-            .any(|player| player.gameprofile.id == self.gameprofile.id)
+            .any(|player| std::ptr::eq(player.as_ref(), self))
     }
 
     /// Vanilla `handleClientCommand(PERFORM_RESPAWN)` with `wonGame`: the credits are
@@ -6003,9 +6018,13 @@ impl Player {
         if pumpkin_scheduler::RegionContext::current()
             .is_some_and(|context| source.regions().contains_context(&context))
         {
+            let Some(admission) = source.admit_transfer(&transition.new_world) else {
+                return false;
+            };
             let player = self.clone();
             return self
                 .spawn_task(async move {
+                    let _admission = admission;
                     player
                         .change_world(
                             source,
@@ -6126,6 +6145,9 @@ impl Player {
         let Some(server) = new_world.server.upgrade() else {
             return false;
         };
+        let Some(_admission) = current_world.admit_transfer(&new_world) else {
+            return false;
+        };
         if self.get_entity().teleport_revision() != revision
             || !new_world.can_enter_chunk(self, position).await
         {
@@ -6200,7 +6222,7 @@ impl Player {
                 .client
                 .java()
                 .map(|client| client.world_transfers.token());
-            self.unload_watched_chunks(&current_world).await;
+            self.unload_for_transfer(&current_world);
 
             if !self.can_finish_world_change() || self.get_entity().is_removed() {
                 return false;
@@ -10066,9 +10088,11 @@ impl EntityBase for Player {
             Some(entity.pos.load())
         } else {
             let player_arc = source.get_player_by_uuid(self.gameprofile.id)?;
+            let admission = source.admit_transfer(&world)?;
             let revision = self.get_entity().invalidate_pending_teleports();
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {
+                let _admission = admission;
                 player_arc
                     .teleport_world_from(
                         TeleportTransition::absolute(world, position, yaw, pitch),

@@ -48,6 +48,7 @@ use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
 use std::{collections::HashMap, sync::atomic::Ordering};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 
 pub mod chunks;
@@ -66,6 +67,8 @@ pub mod game_event;
 mod info;
 mod plugin_events;
 mod raycast;
+mod respawn;
+mod shared_gameplay;
 use entity_persistence::GeneratedSpawns;
 mod player_search;
 pub(crate) use game_event::vibration;
@@ -87,6 +90,7 @@ pub use spawner::{
 };
 pub mod stopwatches;
 mod tick;
+mod transfer;
 
 use crate::block::BlockEvent;
 use crate::{
@@ -104,10 +108,7 @@ use crate::{
     },
     plugin::{
         block::block_break::BlockBreakEvent,
-        player::{
-            player_change_world::PlayerChangeWorldEvent, player_join::PlayerJoinEvent,
-            player_leave::PlayerLeaveEvent, player_respawn::PlayerRespawnEvent,
-        },
+        player::{player_join::PlayerJoinEvent, player_leave::PlayerLeaveEvent},
     },
     server::Server,
 };
@@ -129,7 +130,6 @@ use pumpkin_data::{
     Block, BlockStateId, entity::EntityType, fluid::Fluid, item_stack::ItemStack, world::WorldEvent,
 };
 use pumpkin_data::{BlockDirection, BlockState, translation};
-use pumpkin_inventory::Clearable;
 use pumpkin_inventory::screen_handler::InventoryPlayer;
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
 use pumpkin_protocol::bedrock::client::set_actor_data::{
@@ -140,7 +140,7 @@ use pumpkin_protocol::bedrock::client::start_game::{
 };
 use pumpkin_protocol::java::client::play::CBlockEvent;
 use pumpkin_protocol::java::client::play::{
-    CBlockUpdate, CRespawn, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
+    CBlockUpdate, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
 };
 use pumpkin_protocol::java::client::play::{
     CPlayerSpawnPosition, CRecipeBookSettings, CSystemChatMessage,
@@ -215,6 +215,7 @@ use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
 use crate::world::players::player_touch::{pickup_body, touch_entities};
 use pumpkin_world::chunk::ChunkHeightmapType;
+use transfer::PendingPortalTeleport;
 use uuid::Uuid;
 use weather::Weather;
 
@@ -463,18 +464,6 @@ impl PumpkinError for GetBlockError {
     }
 }
 
-/// A portal crossing waiting for access to the source and destination.
-///
-/// The world looks up the entity by ID when it processes the crossing.
-/// If the entity has left the world in the meantime, the request is discarded.
-struct PendingPortalTeleport {
-    revision: u64,
-    destination: Option<Arc<pumpkin_world::level::FetchTicket>>,
-    entity_id: i32,
-    cause: TeleportCause,
-    transition: portal::PortalDestination,
-}
-
 /// Pumpkin's own world data, empty when missing or unreadable.
 fn read_custom_data(level: &Level) -> NbtCompound {
     let path = level
@@ -496,6 +485,9 @@ fn read_custom_data(level: &Level) -> NbtCompound {
 type UnloadedEntities = (Vec<(ChunkPos, Arc<dyn EntityBase>)>, Arc<SpawnState>);
 
 type PendingPairings = Option<Vec<Arc<entity_tracker::TrackedEntity>>>;
+
+// The permit count must fit the u32 argument to try_acquire_many.
+const TRANSFER_PERMITS: u32 = Semaphore::MAX_PERMITS as u32;
 
 /// Holds the live gameplay state for one dimension.
 ///
@@ -632,6 +624,7 @@ pub struct World {
     entity_regions: std::sync::Mutex<Option<Arc<tick::EntityRegions>>>,
     regional_ticks: tokio::sync::Mutex<tick::RegionalTicks>,
     chunk_tick_batches: DashMap<Option<pumpkin_scheduler::RegionRoute>, tick::ChunkTickBatch>,
+    transfers: Arc<Semaphore>,
 }
 
 #[derive(Clone, Copy)]
@@ -869,6 +862,7 @@ impl World {
             entity_tracker: entity_tracker::EntityTracker::new(),
             entity_regions: std::sync::Mutex::default(),
             chunk_tick_batches: DashMap::new(),
+            transfers: Arc::new(Semaphore::new(TRANSFER_PERMITS as usize)),
             regional_ticks: tokio::sync::Mutex::default(),
         }
     }
@@ -1664,255 +1658,6 @@ impl World {
         }
 
         self.level.close_storage().await
-    }
-
-    /// Vanilla `ServerLevel.isAllowedToEnterPortal`.
-    pub(crate) fn is_allowed_to_enter_portal(&self, to: &Self) -> bool {
-        to.dimension != Dimension::THE_NETHER
-            || self
-                .level_info
-                .load()
-                .game_rules
-                .allow_entering_nether_using_portals
-    }
-
-    // Java's radius 3 portal ticket keeps the central 3x3 entity-ticking for 300 ticks.
-    const PORTAL_TICKET_TIMEOUT: i64 = 300;
-    const PORTAL_TICKET_LEVEL: i8 =
-        pumpkin_world::chunk_system::ChunkLoading::get_level_from_simulation_distance(1);
-
-    pub(crate) fn place_portal_ticket(&self, pos: BlockPos) {
-        let center = pos.chunk_position();
-        let expires = self
-            .get_world_age()
-            .saturating_add(Self::PORTAL_TICKET_TIMEOUT);
-        let mut tickets = self
-            .portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tickets.insert(center, expires).is_none() {
-            let mut loading = self
-                .level
-                .chunk_loading
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loading.add_ticket(center, Self::PORTAL_TICKET_LEVEL);
-            loading.send_change();
-        }
-    }
-
-    fn portal_chunks(center: Vector2<i32>) -> impl Iterator<Item = Vector2<i32>> {
-        pumpkin_data::chunk_view_lut::get_chebyshev_square(1)
-            .iter()
-            .map(move |&(x, z)| center.add_raw(i32::from(x), i32::from(z)))
-    }
-
-    pub(crate) fn has_portal_ticket(&self, pos: Vector2<i32>) -> bool {
-        let now = self.get_world_age();
-        let tickets = self
-            .portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::portal_chunks(pos)
-            .any(|center| tickets.get(&center).is_some_and(|expires| *expires > now))
-    }
-
-    fn collect_portal_chunks(&self, active: &mut FxHashSet<Vector2<i32>>) {
-        let now = self.get_world_age();
-        self.portal_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|center, expires| {
-                if now >= *expires {
-                    let mut loading = self
-                        .level
-                        .chunk_loading
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    loading.remove_ticket(*center, Self::PORTAL_TICKET_LEVEL);
-                    loading.send_change();
-                    return false;
-                }
-                active.extend(Self::portal_chunks(*center));
-                true
-            });
-    }
-
-    // ASYNC: Load the exit in the portal lookup task, before the world tick waits on its owners.
-    pub(crate) async fn queue_portal_teleport(
-        &self,
-        entity_id: i32,
-        revision: u64,
-        cause: TeleportCause,
-        transition: portal::PortalDestination,
-    ) {
-        let ticket = match &transition {
-            portal::PortalDestination::Ready(exit) => {
-                let chunk = BlockPos::floored_v(exit.position).chunk_position();
-                let Some(ticket) = exit.new_world.level.retain_chunk(chunk).await else {
-                    return;
-                };
-                if exit.new_world.regions().is_closed() {
-                    return;
-                }
-                Some(ticket)
-            }
-            portal::PortalDestination::Gateway(..) => None,
-        };
-        if self.regions().is_closed() {
-            return;
-        }
-        self.pending_portal_teleports.push(PendingPortalTeleport {
-            revision,
-            destination: ticket.map(Arc::new),
-            entity_id,
-            cause,
-            transition,
-        });
-    }
-
-    pub(crate) fn queue_pending_mount(&self, vehicle_id: i32, player: &Player) {
-        // Reconnecting gives the same account a new entity ID.
-        self.pending_mounts.push((vehicle_id, player.entity_id()));
-    }
-
-    fn complete_gateway(
-        self: &Arc<Self>,
-        target: &Arc<dyn EntityBase>,
-        revision: u64,
-        request: &Arc<()>,
-        exit: Option<crate::block::entities::end_gateway::GatewayExit>,
-    ) {
-        let entity = target.get_entity();
-        if !Arc::ptr_eq(&entity.world.load(), self) {
-            return;
-        }
-        // Release a suspended pearl even when lookup failed or a newer teleport won.
-        let accepted = entity
-            .portal_manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_if(|portal| {
-                portal
-                    .gateway_request
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, request))
-            });
-        if accepted.is_none() || entity.teleport_revision() != revision || !target.can_use_portal()
-        {
-            return;
-        }
-        let Some(position) = exit.and_then(|prepared| prepared.resolve(self)) else {
-            return;
-        };
-        let angle = (entity.entity_type == &EntityType::ENDER_PEARL).then_some(0.0);
-        Entity::complete_portal_teleport(
-            self,
-            target,
-            TeleportCause::EndGateway,
-            portal::TeleportTransition::absolute(self.clone(), position, angle, angle),
-            None,
-        );
-    }
-
-    // ASYNC: A portal crossing may need regions in both worlds before it can move the riders.
-    async fn drain_pending_portal_teleports(
-        self: &Arc<Self>,
-    ) -> Result<(), region::RegionAccessError> {
-        // A region can disappear between planning and dispatch. Leave retries
-        // for the next drain so one missing destination cannot stall the tick.
-        for _ in 0..self.pending_portal_teleports.len() {
-            let Some(pending) = self.pending_portal_teleports.pop() else {
-                break;
-            };
-            let Some(entity) = self.get_entity_by_id(pending.entity_id) else {
-                continue;
-            };
-            let transition = match pending.transition {
-                portal::PortalDestination::Ready(ref transition) => transition,
-                portal::PortalDestination::Gateway(request, exit) => {
-                    // Resolving an exit can build an island before the landing region is known.
-                    self.run_shared_gameplay(move |world| {
-                        world.complete_gateway(&entity, pending.revision, &request, exit);
-                    })
-                    .await?;
-                    continue;
-                }
-            };
-            if entity.get_entity().teleport_revision() != pending.revision {
-                continue;
-            }
-            let position = BlockPos::floored_v(transition.position);
-            let crossing = transition.clone();
-            let destination = pending.destination.clone();
-            let result = self
-                .run_entity_transition(
-                    entity,
-                    transition.new_world.clone(),
-                    position,
-                    Vec::new(),
-                    move |world, entity| {
-                        if entity.get_entity().teleport_revision() == pending.revision {
-                            Entity::complete_portal_teleport(
-                                world,
-                                entity,
-                                pending.cause,
-                                crossing,
-                                destination,
-                            );
-                        }
-                    },
-                )
-                .await;
-            if let Err(error) = result {
-                if !error.is_owner_unavailable() {
-                    return Err(error);
-                }
-                if !self.regions().is_closed() && !transition.new_world.regions().is_closed() {
-                    self.pending_portal_teleports.push(pending);
-                }
-            }
-        }
-        for _ in 0..self.pending_mounts.len() {
-            let Some((vehicle_id, player_id)) = self.pending_mounts.pop() else {
-                break;
-            };
-            let Some(vehicle) = self.get_entity_by_id(vehicle_id) else {
-                continue;
-            };
-            let Some(player) = self.get_player_by_id(player_id) else {
-                continue;
-            };
-            let position = vehicle.get_entity().block_pos.load();
-            let result = self
-                .run_entity_transition(
-                    vehicle,
-                    self.clone(),
-                    position,
-                    vec![player.clone()],
-                    move |world, vehicle| {
-                        if player.get_entity().is_removed()
-                            || player.get_entity().has_vehicle()
-                            || !Arc::ptr_eq(&player.get_entity().world.load(), world)
-                        {
-                            return;
-                        }
-                        vehicle
-                            .get_entity()
-                            .add_passenger_forced(vehicle.clone(), player);
-                    },
-                )
-                .await;
-            if let Err(error) = result {
-                if !error.is_owner_unavailable() {
-                    return Err(error);
-                }
-                if !self.regions().is_closed() {
-                    self.pending_mounts.push((vehicle_id, player_id));
-                }
-            }
-        }
-        Ok(())
     }
 
     pub fn attach_level_hooks(self: &Arc<Self>) {
@@ -4122,306 +3867,6 @@ impl World {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub async fn respawn_player(self: &Arc<Self>, player: &Arc<Player>, alive: bool) {
-        let last_death_location = player
-            .last_death_location
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
-        let data_kept = u8::from(alive);
-
-        let server = self.server.upgrade();
-        let default_world = server
-            .as_ref()
-            .map_or_else(|| self.clone(), |s| s.find_respawn_dimension());
-
-        // Copy spawn info from default world level_info to avoid holding lock across await
-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
-            let info = default_world.level_info.load();
-            (
-                info.spawn_x,
-                info.spawn_y,
-                info.spawn_z,
-                info.spawn_yaw,
-                info.spawn_pitch,
-                info.game_rules.keep_inventory,
-            )
-        };
-
-        // Get respawn position and dimension
-        let (position, yaw, pitch, respawn_dimension) = if let Some(respawn) =
-            player.calculate_respawn_point(true).await
-        {
-            (
-                respawn.position,
-                respawn.yaw,
-                respawn.pitch,
-                respawn.dimension,
-            )
-        } else {
-            // No valid respawn point - send notification if player had one set
-            if player
-                .respawn_point
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
-            {
-                player
-                    .send_client_packet(&CGameEvent::new(GameEvent::NoRespawnBlockAvailable, 0.0))
-                    .await;
-                let mut guard = player
-                    .respawn_point
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(point) = guard.as_ref()
-                    && !point.force
-                {
-                    *guard = None;
-                }
-            }
-
-            // FIXME: This spawn position calculation is incorrect. Should use vanilla's
-            // proper spawn position calculation (see #1381). The y-level calculation
-            // needs to account for spawn radius and find a safe spawn position.
-            let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
-            default_world
-                .level
-                .get_or_fetch_chunk(chunk_pos, |_| ())
-                .await;
-            let pos_y = default_world.spawn_y_at(Vector2::new(spawn_x, spawn_z), spawn_y);
-
-            (
-                Vector3::new(
-                    f64::from(spawn_x) + 0.5,
-                    f64::from(pos_y),
-                    f64::from(spawn_z) + 0.5,
-                ),
-                spawn_yaw,
-                spawn_pitch,
-                default_world.dimension.clone(),
-            )
-        };
-
-        let mut spawn_loc_event = crate::plugin::api::events::player::player_spawn_location::PlayerSpawnLocationEvent::new(
-            player.clone(),
-            position,
-        );
-        if let Some(ref s) = server {
-            spawn_loc_event = s.plugin_manager.fire(s, spawn_loc_event).await;
-        }
-        let position = spawn_loc_event.spawn_pos;
-
-        // Candidate destination world for a cross-dimension respawn.
-        let candidate_world = if respawn_dimension == self.dimension {
-            None
-        } else {
-            server.as_ref().map_or_else(
-                || {
-                    warn!("Could not get server for cross-dimension respawn");
-                    None
-                },
-                |s| {
-                    let worlds = s.worlds.load();
-                    worlds
-                        .iter()
-                        .find(|w| w.dimension == respawn_dimension)
-                        .cloned()
-                },
-            )
-        };
-
-        // Fire PlayerChangeWorldEvent (cancellable) before the transfer; it runs before
-        // the non-cancellable PlayerRespawnEvent, which observes the resolved world.
-        let (resolved_world, position, yaw, pitch) = if let Some(new_world) = candidate_world {
-            if let Some(ref s) = server {
-                let mut event = PlayerChangeWorldEvent {
-                    player: player.clone(),
-                    previous_world: self.clone(),
-                    new_world: new_world.clone(),
-                    position,
-                    yaw,
-                    pitch,
-                    cancelled: false,
-                };
-                event = s.plugin_manager.fire(s, event).await;
-
-                if event.cancelled {
-                    (None, position, yaw, pitch)
-                } else {
-                    let destination = event.new_world;
-                    let position = event.position;
-                    let yaw = event.yaw;
-                    let pitch = event.pitch;
-
-                    // Skip the transfer if redirected back to the current world.
-                    if destination.uuid != self.uuid {
-                        if !destination.can_enter_chunk(player, position).await {
-                            return;
-                        }
-                        debug!(
-                            "Cross-dimension respawn: {} -> {}",
-                            self.dimension.minecraft_name, destination.dimension.minecraft_name
-                        );
-
-                        // Detach from the old world before publishing into the new one, so no
-                        // observer sees the player in a world whose chunk manager doesn't match.
-                        if self.remove_player(player, false).await.is_none() {
-                            return;
-                        }
-                        player.unload_watched_chunks(self).await;
-                        player.change_world_chunks(&self.level, &destination);
-                        destination.insert_transferred_player(player, position, yaw, pitch);
-                    }
-
-                    (Some(destination), position, yaw, pitch)
-                }
-            } else {
-                warn!("Server dropped during cross-dimension respawn");
-                (None, position, yaw, pitch)
-            }
-        } else {
-            if respawn_dimension != self.dimension {
-                warn!(
-                    "Target world {:?} not found, using world spawn in {:?}",
-                    respawn_dimension, self.dimension
-                );
-            }
-            (None, position, yaw, pitch)
-        };
-
-        // Cancelled or unresolved cross-dimension respawns fall back to the current
-        // world's spawn below; otherwise the resolved values from the event apply.
-        let (target_world, position, yaw, pitch) = resolved_world.as_ref().map_or_else(
-            || (self.clone(), position, yaw, pitch),
-            |new_world| (new_world.clone(), position, yaw, pitch),
-        );
-
-        if target_world.uuid == self.uuid && !target_world.can_enter_chunk(player, position).await {
-            return;
-        }
-
-        // Notify plugins that the player has respawned (non-cancellable).
-        if let Some(server) = self.server.upgrade() {
-            server
-                .plugin_manager
-                .fire(
-                    &server,
-                    PlayerRespawnEvent::new(
-                        player.clone(),
-                        self.clone(),
-                        target_world.clone(),
-                        position,
-                        yaw,
-                        pitch,
-                        alive,
-                    ),
-                )
-                .await;
-        }
-
-        // Send respawn packet with target dimension (using send_packet_now to ensure proper order)
-        player
-            .send_client_packet(&CRespawn::new(
-                PlayerSpawnData::new(
-                    target_world.dimension.clone(),
-                    biome::hash_seed(target_world.level.seed.0),
-                    player.gamemode.load() as u8,
-                    player.gamemode.load() as i8,
-                    false,
-                    target_world.is_flat(),
-                    last_death_location,
-                    VarInt(player.get_entity().portal_cooldown.load(Ordering::Relaxed) as i32),
-                    target_world.sea_level.into(),
-                ),
-                data_kept,
-            ))
-            .await;
-
-        // Inform the client of the default spawn position so the client doesn't
-        // fall back to (0, 2, 0) while the world reloads (fixes rubberbanding).
-        // This must be sent after the CRespawn packet for proper client positioning.
-        let spawn_block_pos = BlockPos(Vector3::new(
-            position.x.round() as i32,
-            position.y.round() as i32,
-            position.z.round() as i32,
-        ));
-        let bedrock_dimension = bedrock_dimension_id(&target_world.dimension);
-        player
-            .send_packet_now_editioned(
-                &CPlayerSpawnPosition::new(
-                    spawn_block_pos,
-                    yaw,
-                    pitch,
-                    target_world.dimension.minecraft_name.to_string(),
-                ),
-                &pumpkin_protocol::bedrock::client::CSetSpawnPosition {
-                    spawn_position_type:
-                        pumpkin_protocol::bedrock::client::SpawnPositionType::WorldRespawn,
-                    block_position: spawn_block_pos,
-                    dimension_type: bedrock_dimension.into(),
-                    spawn_block_pos,
-                },
-            )
-            .await;
-
-        // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
-        player.set_client_loaded(false);
-        player.reset_scoreboard_values_on_respawn(keep_inventory);
-        if !keep_inventory {
-            player.set_experience(0, 0.0, 0);
-            player.inventory.clear();
-        }
-
-        player.get_entity().set_pos(position);
-        player.get_entity().set_rotation(yaw, pitch);
-        player.get_entity().last_pos.store(position);
-        // Restore health last so pickups only resume at the respawn position.
-        player.living_entity.reset_state();
-
-        player.send_permission_lvl_update();
-
-        player.hunger_manager.restart();
-
-        // TODO: difficulty, exp bar, status effect
-
-        // Registered after positioning; a same-dimension respawn keeps its client entities.
-        if target_world.uuid == self.uuid {
-            // Clients never remove a dead entity themselves, so viewers would keep the corpse.
-            target_world
-                .entity_tracker
-                .respawn_entity(&(player.clone() as Arc<dyn EntityBase>), &target_world);
-        } else {
-            target_world.add_arriving_player(player);
-            target_world
-                .entity_tracker
-                .repair_respawned_player(player, &target_world);
-        }
-
-        player
-            .living_entity
-            .send_current_equipment_attribute_modifiers();
-        player
-            .living_entity
-            .apply_and_send_equipment_attribute_modifiers(&[(
-                pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND,
-                player.inventory.held_item(),
-            )]);
-
-        // Load chunks and send world info FIRST (before teleport packet)
-        target_world.send_world_info(player);
-        if !target_world.send_center_chunk(player).await {
-            return;
-        }
-
-        // Send teleport packet after at least the center chunk was delivered
-        player.request_teleport(position, yaw, pitch);
-
-        target_world.refresh_java_player_for_bedrock(player).await;
-    }
-
-    // NOTE: This function doesn't actually await on anything, it just spawns two tokio tasks
     /// Keeps loaded entity chunks in range of non-stopped raids from being evicted while
     /// simulation distance holds their block chunks open outside player view distance.
     pub(crate) fn retain_active_raid_entity_chunks(&self, chunks_to_clean: &mut Vec<Vector2<i32>>) {
@@ -4767,16 +4212,13 @@ impl World {
         chunk.finish_generation(batch, records);
     }
 
-    /// Adds a player to the world and broadcasts a join message if enabled.
-    ///
-    /// This function takes a player's UUID and an `Arc<Player>` reference.
-    /// It inserts the player into the world's `current_players` map using the UUID as the key.
-    /// Additionally, it broadcasts a join message to all connected players in the world.
-    ///
-    /// # Arguments
-    ///
-    /// * `player`: An `Arc<Player>` reference to the player object.
+    /// Adds a player unless the world is unloading. Simulated players start tracking here
+    /// because they skip the normal login sequence.
     pub fn add_player(&self, player: &Arc<Player>) -> Result<(), String> {
+        let _arrival = self
+            .transfers
+            .try_acquire()
+            .map_err(|_| "World is unloading")?;
         self.insert_player(player);
         // Entity tracking starts in the spawn path, after the tab list reached viewers.
         if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
