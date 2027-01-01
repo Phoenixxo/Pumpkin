@@ -102,7 +102,7 @@ impl World {
             .map_err(|error| format!("World tick failed during shutdown: {error}"));
         let mut ticks = self.regional_ticks.lock().await;
         let drain = ticks
-            .reap(true)
+            .reap(None)
             .await
             .map_err(|error| format!("Regional tick failed during shutdown: {error}"));
         let closing = self.start_close();

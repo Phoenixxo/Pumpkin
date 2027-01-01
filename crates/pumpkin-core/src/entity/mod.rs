@@ -5973,7 +5973,7 @@ impl Entity {
             && let Some(raider) = mob.as_raider()
             && let Some(raid_id) = raider.get_raider_data().raid_id.load()
         {
-            let _tick_guard = source_world
+            let tick_guard = source_world
                 .raids_tick_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5985,7 +5985,14 @@ impl Entity {
                 if raider.is_patrol_leader() {
                     raid.remove_leader(raider.get_wave());
                 }
-                raid.remove_from_raid(source_world, self.entity_uuid, raider, true);
+                if raid.detach_raider(self.entity_uuid, raider, true) {
+                    let update = raid.prepare_bossbar_update(source_world);
+                    drop(raids);
+                    drop(tick_guard);
+                    if let Some(update) = update {
+                        update.apply(source_world);
+                    }
+                }
             } else {
                 raider.get_raider_data().raid_id.store(None);
             }

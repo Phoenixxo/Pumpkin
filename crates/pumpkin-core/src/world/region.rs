@@ -552,6 +552,32 @@ impl World {
         }
     }
 
+    // ASYNC: The owner may retire before admission. Only retry unfinished turns.
+    pub(super) async fn run_single_region_group<T, F>(
+        self: &Arc<Self>,
+        route: RegionRoute,
+        turns: Vec<T>,
+        work: F,
+    ) -> Result<Vec<T>, RegionAccessError>
+    where
+        T: Send + 'static,
+        F: Fn(&Arc<Self>, &RegionContext, Vec<T>) -> Result<Vec<T>, SchedulerError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if self.regions().is_closed() {
+            return Err(SchedulerError::Stopped.into());
+        }
+        let executor = CpuExecutor::shared(CpuWorkClass::Simulation)?;
+        match self
+            .run_tick_group(vec![route], turns, &executor, Arc::new(work))
+            .await?
+        {
+            RegionGroupResult::Finished(turns) | RegionGroupResult::Retired(turns) => Ok(turns),
+        }
+    }
+
     /// Runs each group under the locks for all its regions.
     ///
     /// Return unfinished items from `work` if the group needs different regions.
@@ -1040,8 +1066,17 @@ impl World {
         P: Fn(&T) -> Vector2<i32> + Send + Sync + 'static,
         F: Fn(&Arc<Self>, T) + Send + Sync + 'static,
     {
-        self.run_batches(items, move |item| Some(chunk(item)), false, work)
-            .await
+        self.run_batches(
+            items,
+            move |item| Some(chunk(item)),
+            false,
+            move |world, items| {
+                for item in items {
+                    work(world, item);
+                }
+            },
+        )
+        .await
     }
 
     pub(super) async fn run_batches<T, F, P>(
@@ -1054,7 +1089,7 @@ impl World {
     where
         T: Send + 'static,
         P: Fn(&T) -> Option<Vector2<i32>> + Send + Sync + 'static,
-        F: Fn(&Arc<Self>, T) + Send + Sync + 'static,
+        F: Fn(&Arc<Self>, Vec<T>) + Send + Sync + 'static,
     {
         let batches = self
             .collect_region_batches(items, &chunk, skip_stale)
@@ -1064,9 +1099,7 @@ impl World {
             Arc::new(chunk),
             skip_stale,
             Arc::new(move |world: &Arc<Self>, items: Vec<T>| {
-                for item in items {
-                    work(world, item);
-                }
+                work(world, items);
                 0
             }),
         )

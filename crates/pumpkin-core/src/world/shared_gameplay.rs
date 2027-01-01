@@ -98,6 +98,10 @@ pub(super) struct SharedTurn {
 }
 
 impl SharedTurn {
+    pub(super) const fn idle(&self) -> bool {
+        self.replaying.is_none()
+    }
+
     pub(super) fn clear(&mut self) {
         self.blocked.clear();
         self.crossings.clear();

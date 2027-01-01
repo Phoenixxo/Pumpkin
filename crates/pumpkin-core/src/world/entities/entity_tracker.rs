@@ -3090,7 +3090,11 @@ impl EntityTracker {
         let mut groups = FxHashMap::default();
         for entry in members.iter() {
             let base = entry.entity.get_entity();
-            if !active.includes(base.chunk_pos.load()) {
+            if active.deferred.is_some()
+                && active
+                    .selected_chunk(&entry.entity, base.chunk_pos.load())
+                    .is_none()
+            {
                 continue;
             }
             let route = directory.published_region_for_member(base.region_member())?;
@@ -3196,7 +3200,14 @@ impl EntityTracker {
         } else {
             selected = members
                 .iter()
-                .filter(|tracked| active.includes(tracked.entity.get_entity().chunk_pos.load()))
+                .filter(|tracked| {
+                    active
+                        .selected_chunk(
+                            &tracked.entity,
+                            tracked.entity.get_entity().chunk_pos.load(),
+                        )
+                        .is_some()
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             &selected

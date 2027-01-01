@@ -7,8 +7,8 @@ use std::{sync::Arc, time::Instant};
 
 impl TickTask {
     pub(in crate::world) async fn reap(&mut self, ticks: &mut super::RegionalTicks) -> TickResult {
-        let drain = ticks.reap(true).await;
-        self.failure = turn_result([self.result(), drain]).err();
+        ticks.record_result(self.result());
+        self.failure = ticks.reap(None).await.err();
         self.result()
     }
 

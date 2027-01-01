@@ -355,7 +355,6 @@ async fn transfer_during_save(
             .is_some_and(|p| Arc::ptr_eq(&p, &player))
     );
     drop(save);
-    server.shutdown().await;
     Ok(())
 }
 
@@ -2127,7 +2126,7 @@ async fn pistons_finish_in_the_block_ticking_ring() -> Result<(), Box<dyn std::e
     assert_eq!(world.get_block(&head), &Block::MOVING_PISTON);
     let active = super::TickingChunks {
         area: active,
-        deferred: None,
+        ..super::TickingChunks::default()
     };
     assert!(world.block_entities_to_tick(&active).is_empty());
     wait_for_entities(&world, head.chunk_position()).await?;
@@ -2195,7 +2194,7 @@ async fn saved_moving_blocks_resume_in_the_block_ticking_ring()
     assert!(!active.contains(&pos.chunk_position()));
     let active = super::TickingChunks {
         area: active,
-        deferred: None,
+        ..super::TickingChunks::default()
     };
     assert!(world.block_entities_to_tick(&active).is_empty());
     wait_for_entities(&world, pos.chunk_position()).await?;

@@ -10,3 +10,4 @@ mod registration;
 mod registration_tests;
 mod registry;
 pub use registry::EntityRegistry;
+pub(super) use registry::EntitySnapshot;

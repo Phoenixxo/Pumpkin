@@ -1237,6 +1237,64 @@ async fn chunk_updates_sum_region_counts_and_keep_unrouted_updates_together()
 }
 
 #[tokio::test]
+async fn a_new_mining_region_retries_only_the_unfinished_player_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::ai::test_support::{java_sound_recipient, regional_server};
+    use pumpkin_scheduler::RegionContext;
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::Duration;
+
+    let folder = tempfile::tempdir()?;
+    let server = regional_server(&folder).await?;
+    let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+    let (first, _first_peer) = java_sound_recipient(&server, &world, "First")?;
+    let (miner, _miner_peer) = java_sound_recipient(&server, &world, "Miner")?;
+    let players = vec![first, miner.clone()];
+    for player in &players {
+        player.get_entity().set_pos(Vector3::new(8., 64., 8.));
+    }
+    load_player_regions(&world, &[Vector2::new(0, 0)]).await?;
+    let route = world
+        .single_player_region(players.iter())
+        .ok_or("Expected one player region")?;
+    let held = world.regions().owner(route)?.begin(route).await?;
+    let target = BlockPos::new(4104, 64, 8);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let miner_id = miner.entity_id();
+    let mut ticks = std::pin::pin!(world.run_player_batches(players, move |world, player| {
+        let context = RegionContext::current().expect("Missing player context");
+        let other = world
+            .regions()
+            .region_at(target.chunk_position())
+            .expect("Missing target owner");
+        assert_eq!(context.route(), route);
+        assert_eq!(
+            context.contains_route(other),
+            player.entity_id() == miner_id
+        );
+        assert_eq!(
+            observed.fetch_add(1, Relaxed),
+            usize::from(player.entity_id() == miner_id)
+        );
+    }));
+    assert!(futures::poll!(&mut ticks).is_pending());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        load_player_regions(&world, &[target.chunk_position()]),
+    )
+    .await??;
+    assert!(world.regions().has_multiple_regions());
+    miner.start_delayed_destroy(target);
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), ticks).await??;
+    assert_eq!(calls.load(Relaxed), 2);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn waiting_player_tick_follows_a_move_and_locks_the_mining_target()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::entity::ai::test_support::{java_sound_recipient, regional_server};
@@ -1387,6 +1445,13 @@ async fn players_in_end_credits_receive_packets_until_disconnect()
     let (player, _peer) = java_sound_recipient(&server, &world, "Explorer")?;
     let member = player.get_entity().region_member();
     load_player_regions(&world, &[player.get_entity().chunk_pos.load()]).await?;
+    let roster = vec![player.clone()];
+    assert!(
+        world
+            .regions()
+            .published_region_for_member(member)
+            .is_some()
+    );
     assert!(world.take_player_out_for_credits(&player));
     assert!(
         world
@@ -1394,6 +1459,11 @@ async fn players_in_end_credits_receive_packets_until_disconnect()
             .is_empty()
     );
 
+    world
+        .run_player_interactions(roster, |_, _| {
+            panic!("a player in the credits still received a collision or pickup");
+        })
+        .await?;
     player.set_client_loaded(false);
     player.inbound_packets.push(RawPacket {
         id: SPlayerLoaded::to_id(CURRENT_MC_VERSION),
@@ -2030,6 +2100,41 @@ async fn patrols_and_phantoms_can_be_enabled_during_precipitation()
     world.apply_weather_and_spawning(plan);
     assert!(!world.patrol_spawner.is_due());
     assert!(!world.phantom_spawner.is_due());
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ordered_player_batch_skips_a_departed_player_in_a_populated_chunk()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::ai::test_support::{java_sound_recipient, server};
+    use pumpkin_util::math::vector2::Vector2;
+
+    let folder = tempfile::tempdir()?;
+    let server = server(&folder).await?;
+    let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+    let (staying, _peer) = java_sound_recipient(&server, &world, "Staying")?;
+    let (leaving, _other_peer) = java_sound_recipient(&server, &world, "Leaving")?;
+    for p in [&staying, &leaving] {
+        p.get_entity().set_pos(Vector3::new(8.0, 64.0, 8.0));
+    }
+    load_player_regions(&world, &[Vector2::new(0, 0)]).await?;
+    let roster = world.players.load_full();
+    world
+        .remove_player(&leaving, false)
+        .await
+        .ok_or("Missing player")?;
+    assert!(!leaving.client.closed());
+    assert!(Arc::ptr_eq(&leaving.world(), &world));
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    world
+        .run_player_batches(Arc::unwrap_or_clone(roster), move |_, player| {
+            observed.lock().unwrap().push(player.entity_id());
+        })
+        .await?;
+    assert_eq!(*calls.lock().unwrap(), [staying.entity_id()]);
     server.shutdown().await;
     Ok(())
 }

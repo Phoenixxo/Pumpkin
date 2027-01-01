@@ -257,6 +257,35 @@ enum EntityTurn<'a> {
 }
 
 impl EntityTurn<'_> {
+    // Retry a retired route only if the callback never started. Retrying a callback error
+    // could run the same turn twice.
+    fn start<T>(
+        self,
+        world: &World,
+        member: RegionMember,
+        work: impl FnOnce() -> T,
+    ) -> Result<Option<T>, pumpkin_scheduler::SchedulerError> {
+        use pumpkin_scheduler::SchedulerError;
+        let regions = world.regions();
+        let Some(route) = regions.published_region_for_member(member) else {
+            if regions.is_closed() {
+                return Err(SchedulerError::Stopped);
+            }
+            if regions.needs_maintenance() || regions.published_region_for_member(member).is_some()
+            {
+                return Ok(None);
+            }
+            return Err(SchedulerError::InactiveRegionContext);
+        };
+        match self.run(route, work) {
+            Err(SchedulerError::Stopped) if !regions.is_closed() && !regions.is_current(route) => {
+                Ok(None)
+            }
+            Err(SchedulerError::RegionNotOwned { .. }) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     fn run<T>(
         self,
         route: pumpkin_scheduler::RegionRoute,
@@ -277,6 +306,7 @@ impl EntityTurn<'_> {
 fn tick_passengers(
     vehicle: &dyn EntityBase,
     ticking: &FxHashSet<i32>,
+    chunks: &TickingChunks,
     server: &Server,
     context: Option<EntityTurn<'_>>,
 ) -> Result<(), pumpkin_scheduler::SchedulerError> {
@@ -296,12 +326,17 @@ fn tick_passengers(
             continue;
         }
         let tick = || {
-            if passenger.get_player().is_some() {
-                // Players already ran their gameplay tick in the player phase.
+            if passenger.get_player().is_some() || chunks.has_separate_turn(&passenger) {
+                // Riders with their own tick still need to follow the vehicle.
                 crate::entity::position_rider(vehicle, passenger.as_ref());
             } else {
                 let active = ticking.contains(&rider.entity_id);
                 if active {
+                    if let Some(selection) = &chunks.entities
+                        && !selection.claim(&passenger)
+                    {
+                        return Ok(());
+                    }
                     tick_entity(passenger.as_ref(), server);
                     if rider.is_removed() {
                         return Ok(());
@@ -314,7 +349,7 @@ fn tick_passengers(
                     return Ok(());
                 }
             }
-            tick_passengers(passenger.as_ref(), ticking, server, context)
+            tick_passengers(passenger.as_ref(), ticking, chunks, server, context)
         };
         if let Some(context) = context {
             let world = rider.world.load_full();
@@ -485,7 +520,6 @@ fn read_custom_data(level: &Level) -> NbtCompound {
 }
 
 type UnloadedEntities = (Vec<(ChunkPos, Arc<dyn EntityBase>)>, Arc<SpawnState>);
-
 type PendingPairings = Option<Vec<Arc<entity_tracker::TrackedEntity>>>;
 
 // The permit count must fit the u32 argument to try_acquire_many.
@@ -1223,8 +1257,7 @@ impl World {
                 center: player.get_entity().chunk_pos.load(),
                 simulation_distance: sim_dist,
             };
-            // Preserve the published set while its membership is unchanged.
-            // The region tick plan shares it across ticks.
+            // Keep the published chunk set while the player's coverage is unchanged.
             if tracker.players.get(&id) != Some(&area) {
                 tracker.update_player(
                     id,
@@ -1369,50 +1402,45 @@ impl World {
             }
             drop(pending);
             let world = self.clone();
-            if self
-                .level
-                .spawn_task(async move {
-                    // TODO: a refused chunk is read and logged again every tick, see
-                    // `request_entity_chunk`.
-                    let chunk = world.level.get_entity_chunk(pos).await;
-                    let result = world
-                        .run_chunk_job(pos, move |world| {
-                            let still_forced = world
-                                .forced_chunks
+            if !self.level.spawn_detached(async move {
+                // Refused reads can recur on every tick, as in `request_entity_chunk`.
+                let chunk = world.level.get_entity_chunk(pos).await;
+                let result = world
+                    .run_chunk_job(pos, move |world| {
+                        let still_forced = world
+                            .forced_chunks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(&pos)
+                            || world
+                                .game_test_forced_chunks
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .contains(&pos)
-                                || world
-                                    .game_test_forced_chunks
+                                .contains_key(&pos)
+                            || world.has_portal_ticket(pos)
+                            || world.dragon_fight.as_ref().is_some_and(|fight| {
+                                let fight = fight
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .contains_key(&pos)
-                                || world.has_portal_ticket(pos)
-                                || world.dragon_fight.as_ref().is_some_and(|fight| {
-                                    let fight = fight
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    fight.has_players()
-                                        && fight.arena_chunks().any(|chunk| chunk == pos)
-                                });
-                            if still_forced && world.level.is_chunk_loaded(&pos) {
-                                world.activate_entity_chunk(&chunk);
-                            }
-                        })
-                        .await;
-                    if let Err(error) = result
-                        && !error.is_owner_unavailable()
-                    {
-                        warn!("Failed to activate forced entity chunk {pos:?}: {error}");
-                    }
-                    world
-                        .pending_forced_entity_chunks
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&pos);
-                })
-                .is_none()
-            {
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                fight.has_players()
+                                    && fight.arena_chunks().any(|chunk| chunk == pos)
+                            });
+                        if still_forced && world.level.is_chunk_loaded(&pos) {
+                            world.activate_entity_chunk(&chunk);
+                        }
+                    })
+                    .await;
+                if let Err(error) = result
+                    && !error.is_owner_unavailable()
+                {
+                    warn!("Failed to activate forced entity chunk {pos:?}: {error}");
+                }
+                world
+                    .pending_forced_entity_chunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&pos);
+            }) {
                 self.pending_forced_entity_chunks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1890,7 +1918,8 @@ impl World {
             .filter_map(|(index, entity)| {
                 let base = entity.get_entity();
                 let chunk = base.chunk_pos.load();
-                if active_chunks.contains(chunk) && self.level.is_chunk_loaded(&chunk) {
+                let origin = active_chunks.selected_chunk(entity, chunk)?;
+                if active_chunks.area.contains(&origin) && self.level.is_chunk_loaded(&chunk) {
                     return Some((index, chunk));
                 }
 
@@ -2178,19 +2207,7 @@ impl World {
                 });
             }
             self.level.should_unload.store(true, Relaxed);
-            let mut cleaned_chunks = self.entity_chunks_to_clean();
-            if !cleaned_chunks.is_empty() {
-                let world_clone = self.clone();
-                if let Some(server) = self.server.upgrade() {
-                    server.spawn_task(async move {
-                        world_clone.retain_active_raid_entity_chunks(&mut cleaned_chunks);
-                        if !cleaned_chunks.is_empty() {
-                            world_clone.remove_entities_in_chunks(&cleaned_chunks).await;
-                            world_clone.level.clean_entity_chunks(&cleaned_chunks);
-                        }
-                    });
-                }
-            }
+            chunker::schedule_chunk_cleanup(self, self.entity_chunks_to_clean());
             // If autosave is configured and this tick will trigger an autosave, don't double notify
             if self.level.autosave_ticks == 0 {
                 self.level.level_channel.notify();
@@ -3871,34 +3888,30 @@ impl World {
             }
         }
         let world = self.clone();
-        if self
-            .level
-            .spawn_task(async move {
-                match world.level.load_entity_chunk(pos).await {
-                    Ok(chunk) => {
-                        let result = world
-                            .run_chunk_job(pos, move |world| {
-                                if world.level.is_chunk_loaded(&pos) {
-                                    world.activate_entity_chunk(&chunk);
-                                }
-                            })
-                            .await;
-                        if let Err(error) = result
-                            && !error.is_owner_unavailable()
-                        {
-                            warn!("Failed to activate raid entity chunk {pos:?}: {error}");
-                        }
+        if !self.level.spawn_detached(async move {
+            match world.level.load_entity_chunk(pos).await {
+                Ok(chunk) => {
+                    let result = world
+                        .run_chunk_job(pos, move |world| {
+                            if world.level.is_chunk_loaded(&pos) {
+                                world.activate_entity_chunk(&chunk);
+                            }
+                        })
+                        .await;
+                    if let Err(error) = result
+                        && !error.is_owner_unavailable()
+                    {
+                        warn!("Failed to activate raid entity chunk {pos:?}: {error}");
                     }
-                    Err(err) => error!("Failed to load entity chunk {pos:?}: {err}"),
                 }
-                world
-                    .pending_entity_chunks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&pos);
-            })
-            .is_none()
-        {
+                Err(err) => error!("Failed to load entity chunk {pos:?}: {err}"),
+            }
+            world
+                .pending_entity_chunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pos);
+        }) {
             self.pending_entity_chunks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
