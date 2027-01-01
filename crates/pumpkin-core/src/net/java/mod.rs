@@ -159,32 +159,7 @@ fn finish_outgoing_event(
 }
 
 pub(super) use outgoing::ChunkFrame;
-
-/// Regions can still be broadcasting after the server has flushed the tick.
-pub(crate) struct PacketBatch(Vec<Arc<ClientPlatform>>);
-
-impl PacketBatch {
-    pub(crate) fn new<'a>(players: impl Iterator<Item = &'a Player>) -> Self {
-        let mut batch = Self(Vec::with_capacity(players.size_hint().0));
-        for player in players {
-            if let Some(java) = player.client.java() {
-                java.tick_packets.with_buffer(|buffer| buffer.holds += 1);
-                batch.0.push(player.client.clone());
-            }
-        }
-        batch
-    }
-}
-
-impl Drop for PacketBatch {
-    fn drop(&mut self) {
-        for client in &self.0 {
-            if let Some(java) = client.java() {
-                java.finish_packet_batch();
-            }
-        }
-    }
-}
+pub(crate) use outgoing::{BatchRecipients, PacketBatch, SharedRecipients};
 
 #[repr(C)]
 pub struct JavaClient {
@@ -292,7 +267,7 @@ impl JavaClient {
             server_address: pending.server_address,
             address: pending.address,
             connection_state: pending.connection_state,
-            tick_packets: Arc::default(),
+            tick_packets: Arc::new(TickPackets::new(&pending.close_token)),
             close_token: pending.close_token,
             spawn_pending: AtomicBool::new(false),
             join_event: AtomicCell::new(JoinEventState::Pending),
@@ -707,6 +682,7 @@ impl JavaClient {
         ) {
             return;
         }
+        self.tick_packets.invalidate_stream();
         if let Some(bytes) = overflow {
             warn!(
                 "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
@@ -1822,8 +1798,8 @@ mod tests {
         let client = player.client.java().ok_or("Expected Java client")?;
         wait_for_java_packets(&player, &mut peer).await?;
         client.suspend_flushing();
-        let first = PacketBatch::new(std::iter::once(player.as_ref()));
-        let second = PacketBatch::new(std::iter::once(player.as_ref()));
+        let first = world.packet_batch(std::iter::once(player.as_ref()));
+        let second = world.packet_batch(std::iter::once(player.as_ref()));
         assert!(client.try_enqueue_raw_packet_direct(5, &[1]));
         client.resume_flushing();
         assert!(client.try_enqueue_raw_packet_direct(5, &[2]));

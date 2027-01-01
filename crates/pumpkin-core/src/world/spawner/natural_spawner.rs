@@ -27,7 +27,7 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, rng};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -678,6 +678,36 @@ impl SpawnState {
         world: &World,
     ) -> Self {
         Self::from_roster(chunk_count, &entities.load(), world)
+    }
+
+    pub(in crate::world) fn reconcile(
+        &self,
+        world: &World,
+        previous: &Self,
+        original: &[Arc<dyn EntityBase>],
+        current: &[Arc<dyn EntityBase>],
+    ) {
+        let mut added: FxHashSet<_> = current
+            .iter()
+            .map(|actor| Arc::as_ptr(actor).addr())
+            .collect();
+        for actor in original {
+            if !added.remove(&Arc::as_ptr(actor).addr()) {
+                self.remove_entity(world, actor.as_ref());
+            }
+        }
+        if !added.is_empty() {
+            let counted_mobs = previous
+                .counted_mobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for actor in current {
+                if added.contains(&Arc::as_ptr(actor).addr()) {
+                    let base = actor.get_entity();
+                    self.count_mob(world, base, counted_mobs.get(&base.instance_id).copied());
+                }
+            }
+        }
     }
 
     pub(in crate::world) fn from_roster(

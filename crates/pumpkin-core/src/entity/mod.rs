@@ -368,6 +368,41 @@ fn apply_pair_impulse<T: EntityBase + ?Sized>(
     }
 }
 
+// Only the spawn packet is reusable. Metadata and leash holders can change between viewers.
+pub(crate) fn send_java_spawn(
+    actor: &(impl EntityBase + ?Sized),
+    client: &JavaClient,
+    send: &mut dyn FnMut(bytes::Bytes),
+    encode: impl FnOnce(CSpawnEntity) -> Option<bytes::Bytes>,
+) {
+    let entity = actor.get_entity();
+    let metadata = actor.java_spawn_metadata(CURRENT_MC_VERSION);
+    let mut spawn_packet = entity.create_spawn_packet();
+    spawn_packet.data = actor.java_spawn_data();
+    if let Some(data) = encode(spawn_packet) {
+        send(data);
+    }
+    if let Some(meta) = metadata {
+        let meta_packet = CSetEntityMetadata::new(entity.entity_id.into(), meta);
+        if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
+            send(meta_data);
+        }
+    }
+    let holder = entity
+        .get_leash_holder()
+        .map(|holder| holder.get_entity().entity_id);
+    if let Some(holder_id) = holder {
+        let link_packet = pumpkin_protocol::java::client::play::CSetEntityLink::new(
+            entity.entity_id,
+            holder_id,
+            true,
+        );
+        if let Ok(link_data) = client.serialize_packet(&link_packet) {
+            send(link_data);
+        }
+    }
+}
+
 pub trait EntityBase: Send + Sync + std::any::Any {
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         self.get_entity().write_nbt(nbt);
@@ -1214,32 +1249,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     /// Emits the entity's Java spawn packets through the caller's sender.
     fn send_java_spawn_packets(&self, client: &JavaClient, send: &mut dyn FnMut(bytes::Bytes)) {
-        let entity = self.get_entity();
-        let metadata = self.java_spawn_metadata(CURRENT_MC_VERSION);
-        let mut spawn_packet = entity.create_spawn_packet();
-        spawn_packet.data = self.java_spawn_data();
-        if let Ok(data) = client.serialize_packet(&spawn_packet) {
-            send(data);
-        }
-        if let Some(meta) = metadata {
-            let meta_packet = CSetEntityMetadata::new(entity.entity_id.into(), meta);
-            if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
-                send(meta_data);
-            }
-        }
-        let holder = entity
-            .get_leash_holder()
-            .map(|holder| holder.get_entity().entity_id);
-        if let Some(holder_id) = holder {
-            let link_packet = pumpkin_protocol::java::client::play::CSetEntityLink::new(
-                entity.entity_id,
-                holder_id,
-                true,
-            );
-            if let Ok(link_data) = client.serialize_packet(&link_packet) {
-                send(link_data);
-            }
-        }
+        send_java_spawn(self, client, send, |spawn| {
+            client.serialize_packet(&spawn).ok()
+        });
     }
 
     fn damage_with_context(

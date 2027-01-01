@@ -451,9 +451,8 @@ impl World {
         packets: bool,
         work: &PlayerAction,
     ) -> Result<Vec<PlayerTurn>, SchedulerError> {
-        let _batch = packets.then(|| {
-            crate::net::java::PacketBatch::new(turns.iter().map(|turn| turn.player.as_ref()))
-        });
+        let _batch =
+            packets.then(|| self.packet_batch(turns.iter().map(|turn| turn.player.as_ref())));
         let mut retry = Vec::new();
         for mut turn in turns {
             if !turn.active(self, packets) {

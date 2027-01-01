@@ -839,9 +839,14 @@ impl World {
         let regional = server.advanced_config.world.region_tick_scheduler
             && !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager);
         let batches = if regional {
-            let deferred = deferred.clone();
-            self.run_simulation(move |world| world.entity_tracker.update_regions(&world, &deferred))
-                .await??
+            let active = self.ticking_chunks(&deferred);
+            let players = players.to_vec();
+            self.run_simulation(move |world| {
+                world
+                    .entity_tracker
+                    .update_regions(&world, &active, &players)
+            })
+            .await??
         } else {
             None
         };
@@ -849,10 +854,11 @@ impl World {
             let players = players.to_vec();
             return self
                 .run_shared_gameplay(move |world| {
-                    for player in players {
-                        player.send_velocity_changes();
-                    }
-                    world.entity_tracker.update_all_except(&world, &deferred);
+                    super::entity_tracker::TrackingBatch::apply_all(
+                        &world,
+                        &players,
+                        &world.ticking_chunks(&deferred),
+                    );
                 })
                 .await;
         };

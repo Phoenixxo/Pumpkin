@@ -14,7 +14,10 @@ use std::time::Duration;
 use super::JavaClient;
 use bytes::Bytes;
 
+mod batch;
 mod compression;
+pub(super) use batch::TickPackets;
+pub use batch::{BatchRecipients, PacketBatch, SharedRecipients};
 pub(in crate::net) use compression::ChunkFrame;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::{
@@ -281,40 +284,6 @@ impl PacketBuffer {
     }
 }
 
-#[derive(Default)]
-pub(super) struct TickPackets {
-    pub(super) flush_holds: AtomicUsize,
-    barriers: AtomicUsize,
-    pub(super) closing: AtomicBool,
-    buffer: std::sync::Mutex<PacketBuffer>,
-}
-
-impl TickPackets {
-    pub(super) fn with_buffer<T>(&self, f: impl FnOnce(&mut PacketBuffer) -> T) -> T {
-        let mut buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut buffer)
-    }
-
-    fn should_flush(&self) -> bool {
-        self.with_buffer(|buffer| {
-            buffer.flush_on_release = buffer.holds != 0;
-            !buffer.flush_on_release
-        })
-    }
-
-    fn finish(&self, release: impl FnOnce(&mut PacketBuffer)) {
-        self.with_buffer(|buffer| {
-            buffer.holds -= 1;
-            if buffer.holds == 0 {
-                release(buffer);
-            }
-        });
-    }
-}
-
 impl super::JavaClient {
     pub(super) fn finish_packet_tick(&self) {
         self.tick_packets.with_buffer(|buffer| {
@@ -368,45 +337,6 @@ impl super::JavaClient {
         });
         if !open {
             decrement_pending_bytes(&self.pending_bytes, len);
-        }
-    }
-
-    /// Reserve the viewer's updates together and keep each move next to its head rotation.
-    pub(crate) fn enqueue_unobserved_moves(&self, moves: &[(Bytes, Option<Bytes>)]) {
-        if moves.is_empty() || self.is_closed() {
-            return;
-        }
-        let mut remaining = 0;
-        for (body, head) in moves {
-            if body.len() > MAX_BATCH_PACKET_LEN
-                || head
-                    .as_ref()
-                    .is_some_and(|h| h.len() > MAX_BATCH_PACKET_LEN)
-            {
-                for (body, head) in moves {
-                    self.enqueue_unobserved_update(body, head.as_ref());
-                }
-                return;
-            }
-            remaining += body.len() + head.as_ref().map_or(0, Bytes::len);
-        }
-        if self.reserve_bytes(remaining).is_none() {
-            return;
-        }
-        self.tick_packets.with_buffer(|buffer| {
-            for (body, head) in moves {
-                if !buffer.push(self, body, head.as_ref()) {
-                    break;
-                }
-                remaining -= body.len() + head.as_ref().map_or(0, Bytes::len);
-            }
-            if !buffer.can_batch(self) {
-                buffer.submit(self, false);
-            }
-        });
-        // The buffer releases the bytes for any prefix it failed to submit.
-        if remaining != 0 {
-            decrement_pending_bytes(&self.pending_bytes, remaining);
         }
     }
 
@@ -1020,7 +950,7 @@ async fn next_step(
     // Check the tail under the send lock so the next producer either joins
     // this write or wakes the receiver. Earlier barriers always go first.
     if packet_receiver.is_empty()
-        && let Some(batch) = ctx.tick_packets.with_buffer(|buffer| {
+        && let Some(batch) = ctx.tick_packets.local_tail(|buffer| {
             if packet_receiver.is_empty() {
                 if buffer.holds == 0
                     && ctx.tick_packets.flush_holds.load(Ordering::Acquire) == 0

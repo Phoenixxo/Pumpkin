@@ -1572,19 +1572,25 @@ impl Player {
         }
     }
 
-    /// Pairs tracked entities in chunks that were just queued for a player.
-    fn pair_entities_in_chunks(
-        &self,
-        world: &crate::world::World,
-        chunks: &[pumpkin_util::math::vector2::Vector2<i32>],
-    ) {
+    fn pair_entities_in_chunks(&self, world: &Arc<World>, chunks: &[Vector2<i32>]) {
         if chunks.is_empty() {
             return;
         }
-        if let Some(player) = world.get_player_by_uuid(self.gameprofile.id) {
-            world
-                .entity_tracker
-                .update_player_chunks(&player, world, chunks);
+        if let Some(player) = world.get_player_by_uuid(self.gameprofile.id)
+            && std::ptr::eq(player.as_ref(), self)
+        {
+            let pending = world.entity_tracker.pair_chunk_entities(
+                &player,
+                world,
+                chunks,
+                pumpkin_scheduler::RegionContext::current().as_ref(),
+            );
+            if !pending.is_empty() {
+                let world = world.clone();
+                self.spawn_task(async move {
+                    Self::pair_delivered_chunks(&world, player, pending).await;
+                });
+            }
         }
     }
 
@@ -1652,8 +1658,7 @@ impl Player {
         tokio::join!(receipts, pairing);
     }
 
-    // ASYNC: Only pairing needs access to the player's region.
-    async fn pair_delivered_chunks(
+    pub(crate) async fn pair_delivered_chunks(
         world: &Arc<World>,
         player: Arc<Self>,
         ready: Vec<Vector2<i32>>,
@@ -1666,7 +1671,7 @@ impl Player {
             .run_player_chunk_job(
                 player,
                 PlayerChunks::Delivery(ready.clone()),
-                move |world, player| {
+                move |world, player, pairings| {
                     let mut ready = ready;
                     if let Some(context) = pumpkin_scheduler::RegionContext::current() {
                         ready.retain(|pos| {
@@ -1677,7 +1682,12 @@ impl Player {
                                     .is_some_and(|route| context.contains_route(route))
                         });
                     }
-                    player.pair_entities_in_chunks(&world, &ready);
+                    if world
+                        .get_player_by_uuid(player.gameprofile.id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &player))
+                    {
+                        pairings.apply(&player, &world, |chunk| ready.contains(chunk));
+                    }
                     if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
                         player.try_bedrock_spawn();
                     }
@@ -1987,6 +1997,10 @@ impl Player {
 
     pub fn update_chunk_tickets_for_gamemode(self: &Arc<Self>) {
         crate::world::chunker::update_position(self);
+    }
+
+    pub(crate) fn world_visit(&self) -> u32 {
+        self.world_change_count.load(Ordering::Acquire)
     }
 
     pub fn change_world_chunks(
@@ -7973,14 +7987,6 @@ impl Player {
         );
         self.living_entity.entity.set_synced_data(
             pumpkin_data::tracked_data::player::PLAYER_MAIN_HAND,
-            config.main_hand as u8,
-        );
-        self.living_entity.entity.set_synced_data(
-            pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
-            config.skin_parts,
-        );
-        self.living_entity.entity.set_synced_data(
-            pumpkin_data::tracked_data::player::MAIN_ARM_ID,
             config.main_hand as u8,
         );
     }

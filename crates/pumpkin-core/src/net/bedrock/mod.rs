@@ -1221,32 +1221,46 @@ impl BedrockClient {
         }
     }
 
+    // Chat and time callbacks can trigger another broadcast of the same kind.
+    pub(crate) const fn defer_broadcast<P: BClientPacket>() -> bool {
+        matches!(P::PACKET_ID, CSetTime::PACKET_ID | SText::PACKET_ID)
+    }
+
+    pub(crate) fn serialize_broadcast<P: BClientPacket>(&self, packet: &P) -> Option<Bytes> {
+        self.serialize_packet(packet)
+            .inspect_err(|err| {
+                error!(
+                    "Failed to serialize Bedrock packet {}: {err}",
+                    std::any::type_name::<P>()
+                );
+            })
+            .ok()
+    }
+
     pub(crate) fn try_enqueue_broadcast_packet<P: BClientPacket>(&self, packet: &P) {
-        match self.serialize_packet(packet) {
-            // A synchronous plugin call can broadcast a message or change the clock.
-            // Calling the same plugin back here would wait for its own call to return.
-            Ok(data) => match P::PACKET_ID {
-                CSetTime::PACKET_ID | SText::PACKET_ID => self.try_enqueue_packet_on_writer(data),
-                _ => self.try_enqueue_packet(data),
-            },
-            Err(err) => error!(
-                "Failed to serialize Bedrock packet {}: {err}",
-                std::any::type_name::<P>()
-            ),
+        let Some(data) = self.serialize_broadcast(packet) else {
+            return;
+        };
+        if Self::defer_broadcast::<P>() {
+            self.try_enqueue_packet_on_writer(data);
+        } else {
+            self.try_enqueue_packet(data);
         }
     }
 
     /// Scoreboard transitions queue their packets under a lock. Run plugin callbacks on the writer.
     pub(crate) fn try_enqueue_scoreboard_packet<P: BClientPacket>(&self, packet: &P) {
         match self.serialize_packet(packet) {
-            Ok(data) => self.try_enqueue_packet_on_writer(data),
+            Ok(data) => {
+                self.try_enqueue_packet_on_writer(data);
+            }
             Err(err) => error!("Failed to serialize Bedrock packet: {err}"),
         }
     }
 
-    fn try_enqueue_packet_on_writer(&self, data: Bytes) {
+    pub(crate) fn try_enqueue_packet_on_writer(&self, data: Bytes) -> bool {
         let Some(packet_len) = self.reserve_bytes(data.len()) else {
-            return;
+            return false;
         };
         let mut packet = OutgoingPacket::normal(data, self.sub_client_id, self.id);
         packet.event_recipient = self
@@ -1256,7 +1270,7 @@ impl BedrockClient {
             .as_ref()
             .and_then(|player| player.client.bedrock())
             .map(Arc::downgrade);
-        self.queue_outgoing(packet, packet_len);
+        self.queue_outgoing(packet, packet_len)
     }
 
     async fn send_and_wait_translated(&self, (packet_data, extras): (Option<Bytes>, Vec<Bytes>)) {

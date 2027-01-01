@@ -1338,12 +1338,18 @@ impl EntityTickBatch {
         if routes.iter().any(|&route| !context.contains_route(route)) {
             return false;
         }
-        TrackingBatch::apply_in_region(world, &self.players, tracked);
+        TrackingBatch::apply_in_region(
+            world,
+            &self.players,
+            tracked,
+            plan.entities.active_chunks.deferred.is_some(),
+        );
         true
     }
 
     fn tracking_batch(&self, plan: &TickPlan) -> TrackingBatch {
         TrackingBatch {
+            partial: plan.entities.active_chunks.deferred.is_some(),
             players: self.players.clone(),
             entities: self
                 .tracking
@@ -1853,7 +1859,7 @@ impl World {
         let planning = server.clone();
         let plan = self
             .run_simulation(move |world| {
-                let tracking = world.entity_tracker.tracking_groups(&world)?;
+                let tracking = world.entity_tracker.tracking_groups(&world, &active)?;
                 let mut entities = world.prepare_entity_ticks(&planning, &selected, active);
                 entities.deferred = None;
                 let mut plan = TickPlan {
@@ -2021,7 +2027,7 @@ mod tests {
             entities: Arc::new(entities),
             tracking: world
                 .entity_tracker
-                .tracking_groups(world)
+                .tracking_groups(world, &crate::world::TickingChunks::default())
                 .ok_or("Missing tracking groups")?,
             server: server.clone(),
             ring: FxHashMap::default(),
